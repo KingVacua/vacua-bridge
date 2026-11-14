@@ -1,0 +1,19 @@
+# .pre-push-audit.conf — Pre-Push Audit Gate configuration
+# Place at the repository root; the hook sources it before every push.
+# Every key is optional — uncomment to override a default.
+
+# ── Gates ────────────────────────────────────────────────────────────────────
+# BLOCK_CONFLICTS=1     # block on unmerged paths / conflict markers (default 1)
+# BLOCK_UNCOMMITTED=1   # block on staged or unstaged changes (default 1)
+# WARN_UNTRACKED=1      # warn on untracked files without blocking (default 1)
+# BLOCK_BEHIND=1        # block when the branch is behind the remote (default 1)
+# BLOCK_LINT=1          # block when linters fail (default 1)
+# BLOCK_TESTS=1         # block when the test suite fails (default 1)
+
+# ── Timeouts (seconds) ────────────────────────────────────────────────────────
+# TEST_TIMEOUT=600      # test suite timeout (default 600)
+# LINT_TIMEOUT=300      # per-linter timeout (default 300)
+
+# ── Audit log ─────────────────────────────────────────────────────────────────
+# LOG_ENABLED=1         # append one JSON line per push attempt (default 1)
+# LOG_FILE=".git/pre-push-audit.log"

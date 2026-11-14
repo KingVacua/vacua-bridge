@@ -1,0 +1,19 @@
+# ci-audit.yml — server-side copy of the pre-push audit
+# Copy to .github/workflows/ci-audit.yml so that anything bypassed locally
+# with --no-verify is still caught in CI.
+name: pre-push audit
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # full history so divergence checks can compare
+
+      - name: Run audit gates
+        run: bash hooks/pre-push-audit.sh --check
