@@ -5,6 +5,31 @@ Solidity 0.8.28 · OpenZeppelin Contracts v5.7.0 · Foundry
 Status: **unaudited reference implementation**. Do not hold real value until an external audit,
 a testnet soak, and the deployment checklist below are complete.
 
+## Code review fixes (2026-12-14)
+
+A review found six ways to lose funds or stop the bridge. All six are fixed and covered by
+new tests (`forge test`: 41 passing). The contracts changed, so any earlier deployment is
+superseded and must be redeployed.
+
+| Was | Now |
+|---|---|
+| A wrong `remoteBridge` froze every locked token forever | `setRemoteBridge` rejects an EOA, and `resetRemoteBridge` fixes a bad binding while `_fundsAtRisk() == 0` (vault: `totalLocked`, minter: wrapped supply). Events added. |
+| A validator rotation orphaned in-flight unlocks (burned tokens lost) | The previous set keeps signing power for `EPOCH_GRACE_PERIOD` (24 h), and a message that uses any previous member needs `max(new, previous)` signatures. |
+| Tokens sent to the vault with no lock record were stuck | `rescueSurplus` releases only the balance above `totalLocked`; `rescueToken` handles other ERC-20s and refuses the bridged token. |
+| Wrapped decimals were trusted from a parameter | `initDecimals(canonicalDecimals)` must be called by the admin and must match the wrapped token, or `mint` reverts `DecimalsNotValidated` / `DecimalsMismatch`. `Deploy.s.sol` checks against `CANONICAL_TOKEN` when it is set. |
+| An admin key could raise the outflow limit and refill the bucket instantly | Raising the cap must be scheduled and then activated after `RATE_LIMIT_CHANGE_DELAY` (1 day); tightening is immediate; a limit change keeps the current bucket level. |
+| `ValidatorSet.renounceOwnership` would freeze key rotation forever | It reverts `RenounceDisabled`. Use `transferOwnership` + `acceptOwnership`. |
+
+Deployment order now ends with `initDecimals`:
+
+```
+# on the destination chain, from the admin multisig
+initDecimals(<decimals of the canonical token>)
+```
+
+Still out of scope (unchanged by this review): an external audit, formal verification, gas
+work, and a testnet soak. The bridge still trusts the M-of-N validator quorum by design.
+
 ## Architecture
 
 ```
@@ -23,10 +48,10 @@ a testnet soak, and the deployment checklist below are complete.
 | Contract | Single responsibility |
 |---|---|
 | `libraries/BridgeTypes.sol` | Signed `Transfer` struct, EIP-712 typehash, `CrossTransfer` event |
-| `validators/ValidatorSet.sol` | M-of-N signature verification; `Ownable2Step`; atomic set replacement with an on-chain majority floor |
-| `common/BridgeBase.sol` | Roles, `Pausable`, `ReentrancyGuard`, route binding, `processedNonces`, outflow rate limit |
-| `source/BridgeVault.sol` | Custody of one canonical token: `lock` / `unlock` |
-| `destination/BridgeMinter.sol` | Supply control of the wrapped token: `mint` / `burn` |
+| `validators/ValidatorSet.sol` | M-of-N signature verification; `Ownable2Step`; atomic set replacement with an on-chain majority floor; 24h grace window for the replaced set |
+| `common/BridgeBase.sol` | Roles, `Pausable`, `ReentrancyGuard`, route binding, `processedNonces`, delayed outflow rate limit |
+| `source/BridgeVault.sol` | Custody of one canonical token: `lock` / `unlock`, plus `rescueSurplus` / `rescueToken` for tokens with no lock record |
+| `destination/BridgeMinter.sol` | Supply control of the wrapped token: `mint` / `burn`, gated by `initDecimals` |
 | `destination/WrappedToken.sol` | ERC-20 whose only minter is the immutable deploying bridge |
 
 ### Requirement map
@@ -44,9 +69,9 @@ a testnet soak, and the deployment checklist below are complete.
 
 | Role | Holder | Powers | Cannot |
 |---|---|---|---|
-| `DEFAULT_ADMIN_ROLE` | Admin multisig (e.g. Safe 3-of-5) | Unpause, set rate limit, bind remote (once) | Mint, unlock, change wrapped-token minter |
+| `DEFAULT_ADMIN_ROLE` | Admin multisig (e.g. Safe 3-of-5) | Unpause, tighten the rate limit, schedule and activate a looser one, bind or reset the remote while no funds are at risk, call `initDecimals` | Mint, unlock, change wrapped-token minter |
 | `PAUSER_ROLE` | Guardian / monitoring key | Pause | Unpause or move funds |
-| `ValidatorSet.owner` | Admin multisig (`Ownable2Step`) | Replace the validator set | Lower threshold below a strict majority |
+| `ValidatorSet.owner` | Admin multisig (`Ownable2Step`) | Replace the validator set | Lower threshold below a strict majority; renounce ownership |
 | Relayer | Anyone | Submit already-signed messages | Forge, alter or replay a message |
 
 ## Security assumptions and attack vectors (address before deployment)
@@ -80,8 +105,8 @@ a testnet soak, and the deployment checklist below are complete.
    returns `false` ([OpenZeppelin — ERC-20 utilities](https://docs.openzeppelin.com/contracts/5.x/api/token/erc20)).
    Fee-on-transfer tokens are credited by balance delta, so the destination never mints the fee.
    **Rebasing, ERC-777 hook, pausable/blocklist and upgradeable tokens are out of scope**: a
-   negative rebase breaks `totalLocked == balance`, and an issuer freeze can strand escrow.
-   Allow-list one vetted token per vault.
+   negative rebase breaks `totalLocked == balance` (use `rescueSurplus` for the positive case),
+   and an issuer freeze can strand escrow. Allow-list one vetted token per vault.
 
 Additional operational assumptions:
 - **Admin key.** Use a multisig with `adminTransferDelay` ≥ 2 days so an admin hand-over is
@@ -96,13 +121,16 @@ Additional operational assumptions:
 
 | Check | Result |
 |---|---|
-| `forge test` | 25 / 25 pass (incl. 512-run fuzz of the supply invariant) |
-| Slither (`--exclude-informational`, lib/test filtered) | 6 low/benign findings, reviewed: strict `== 0` guard (intended), timestamp use in rate limit (intended), reentrancy-benign into the bridge's own immutable token while `nonReentrant` is held |
+| `forge test` | 41 / 41 pass (3 suites, incl. 512-run fuzz of the supply invariant) |
+| `forge build` | compiles; lint warnings only (timestamp in the rate limiter, require in a loop) |
+| Slither (earlier run, `--exclude-informational`, lib/test filtered) | 6 low/benign findings, reviewed: strict `== 0` guard (intended), timestamp use in rate limit (intended), reentrancy-benign into the bridge's own immutable token while `nonReentrant` is held. Not re-run after the 2026-12-14 changes. |
 
 Covered attacks: replay, below-threshold, duplicate signer, non-validator, removed validator,
 cross-chain signature reuse, tampered amount, fake source contract, wrong target chain,
 reentrancy via token hook, `false`-returning token, no-return token, fee-on-transfer, rate limit,
-pause roles, one-time remote binding, two-step ownership.
+pause roles, one-time remote binding, two-step ownership, plus (new) wrong remote binding and
+recovery, validator rotation during a pending unlock, grace-window expiry, surplus rescue,
+decimals mismatch, and the delayed rate-limit change.
 
 ## Usage
 
@@ -112,6 +140,7 @@ forge test -vv
 forge script script/Deploy.s.sol --sig "deploySource()" --rpc-url $ETH_RPC --account deployer --broadcast
 forge script script/Deploy.s.sol --sig "deployDestination()" --rpc-url $ARB_RPC --account deployer --broadcast
 # then, from the admin multisig on each chain: setRemoteBridge(<counterpart>)
+# and on the destination leg: initDecimals(<canonical decimals>) before the first mint
 ```
 
 Required env: `VALIDATORS` (comma-separated, ascending), `THRESHOLD`, `ADMIN_MULTISIG`,
