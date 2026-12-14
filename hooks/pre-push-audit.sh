@@ -14,13 +14,15 @@
 #    [3] divergence       — branch is not behind the remote
 #    [4] linters          — npm lint / eslint / prettier / ruff / flake8 /
 #                           golangci-lint / go vet / shellcheck on pushed files
-#    [5] tests            — npm test / make test / pytest / go test / cargo test
+#    [5] tests            — npm test / make test / pytest / unittest / go test / cargo test
 #
 #  Usage (automatic):  installed as .git/hooks/pre-push by install.sh
 #  Usage (manual):     hooks/pre-push-audit.sh --check
 #  Break-glass:        git push --no-verify
-#  Config:            .pre-push-audit.conf (sourced; see .pre-push-audit.conf.example)
-#  Audit log:         .git/pre-push-audit.log (one JSON line per attempt)
+#  Config:            .pre-push-audit.conf (sourced when untracked and not
+#                     world-writable; see .pre-push-audit.conf.example)
+#  Audit log:         $(git rev-parse --git-dir)/pre-push-audit.log (one JSON
+#                     line per attempt)
 #
 #  Requires bash 3.2+ (macOS default compatible). No network access needed
 #  beyond what the underlying test/lint commands themselves use.
@@ -40,11 +42,22 @@ BLOCK_TESTS=1         # block push when the test suite fails
 TEST_TIMEOUT=600      # test suite timeout, seconds
 LINT_TIMEOUT=300      # per-linter timeout, seconds
 LOG_ENABLED=1
-LOG_FILE=".git/pre-push-audit.log"
+# --git-dir, not ".git": in a worktree .git is a file, not a directory.
+LOG_FILE="$(git rev-parse --git-dir 2>/dev/null || echo .git)/pre-push-audit.log"
 
-if [ -f .pre-push-audit.conf ]; then
-  # shellcheck disable=SC1091
-  . ./.pre-push-audit.conf
+# The config is shell, so only read a copy that git does not track and that
+# no one else can write. A tracked config would let any branch run commands
+# on the pusher's machine.
+CONF_FILE=".pre-push-audit.conf"
+if [ -f "$CONF_FILE" ]; then
+  if git ls-files --error-unmatch "$CONF_FILE" >/dev/null 2>&1; then
+    echo "pre-push-audit: ignoring $CONF_FILE — it is tracked by git; keep local config untracked" >&2
+  elif [ -n "$(find "$CONF_FILE" -maxdepth 0 -perm -o+w 2>/dev/null)" ]; then
+    echo "pre-push-audit: ignoring $CONF_FILE — it is world-writable" >&2
+  else
+    # shellcheck disable=SC1091
+    . "./$CONF_FILE"
+  fi
 fi
 
 # ── Break-glass environment switches (in addition to git push --no-verify) ───
@@ -132,7 +145,8 @@ check_conflicts() {
   [ -f "$gitdir/REVERT_HEAD" ]      && in_progress="${in_progress:+$in_progress + }revert"
 
   unmerged="$(git ls-files -u 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ')"
-  markers="$(git grep -n -I -E '^(<<<<<<<|>>>>>>>) ' -- . 2>/dev/null | head -10 || true)"
+  # An end-of-line marker and a bare ======= separator count as conflicts too.
+  markers="$(git grep -n -I -E '^(<<<<<<<|>>>>>>>|\|\|\|\|\|\|\|)( |$)|^=======$' -- . 2>/dev/null | head -10 || true)"
 
   if [ -n "$in_progress" ] || [ -n "$unmerged" ] || [ -n "$markers" ]; then
     record FAIL "merge conflicts" "pending conflicts detected"
@@ -264,7 +278,8 @@ check_lint() {
       while IFS= read -r f; do
         case "$f" in
           *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs|*.css|*.scss|*.json|*.md|*.yaml|*.yml)
-            [ -n "$f" ] && pretty+=("$f") ;;
+            [ -n "$f" ] && pretty+=("$f")
+            ;;
         esac
       done <<< "$CHANGED_FILES"
       if [ "${#pretty[@]}" -gt 0 ]; then
@@ -340,9 +355,21 @@ check_tests() {
     label="go test";   run_step "$TEST_TIMEOUT" go test ./...
   elif [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
     label="cargo test"; run_step "$TEST_TIMEOUT" cargo test
+  elif [ -d tests ] && compgen -G "tests/test_*.py" >/dev/null 2>&1 && { [ -x .venv/bin/python ] || command -v python3 >/dev/null 2>&1; }; then
+    # Standard-library fallback: a tests/ tree gates the push even when the
+    # repo has no Makefile and pytest is not installed (e.g. on CI runners).
+    local py="python3" pypath=""
+    [ -x .venv/bin/python ] && py=".venv/bin/python"
+    [ -d src ] && pypath="src"
+    label="unittest"
+    if [ -n "$pypath" ]; then
+      run_step "$TEST_TIMEOUT" env PYTHONPATH="$pypath" "$py" -m unittest discover -s tests -p 'test_*.py'
+    else
+      run_step "$TEST_TIMEOUT" "$py" -m unittest discover -s tests -p 'test_*.py'
+    fi
   else
     record WARN "tests" "no test suite detected"
-    warn "no test suite detected (npm test / make test / pytest / go test / cargo test)"
+    warn "no test suite detected (npm test / make test / pytest / unittest / go test / cargo test)"
     return 0
   fi
 
