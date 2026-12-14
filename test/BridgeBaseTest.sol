@@ -120,7 +120,7 @@ abstract contract BridgeTestBase is Test, ICrossTransferEvents {
 
     function _mint(BridgeTypes.Transfer memory t) internal {
         vm.chainId(ARB);
-        bytes[] sigs = _sign(minter, t, _keys(0, 1));
+        bytes[] memory sigs = _sign(minter, t, _keys(0, 1));
         minter.mint(t, sigs);
     }
 }
