@@ -15,6 +15,8 @@ contract BridgeVault is BridgeBase {
     using SafeERC20 for IERC20;
 
     error InsufficientLocked(uint256 requested, uint256 locked);
+    error InsufficientSurplus(uint256 requested, uint256 surplus);
+    error RescueNotAllowed();
 
     /// @notice The only token this vault accepts. One vault per token keeps accounting isolated.
     IERC20 public immutable token;
@@ -74,5 +76,30 @@ contract BridgeVault is BridgeBase {
         if (t.amount > totalLocked) revert InsufficientLocked(t.amount, totalLocked);
         totalLocked -= t.amount;
         token.safeTransfer(t.recipient, t.amount);
+    }
+
+    /// @notice Recover canonical tokens that reached the vault without a `lock` record
+    ///         (a direct transfer, a rebase, or a seized-and-returned balance).
+    /// @dev Only the balance above `totalLocked` can move, so user escrow is untouchable.
+    function rescueSurplus(address to, uint256 amount) external nonReentrant onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (to == address(0)) revert ZeroAddress();
+        uint256 balance = token.balanceOf(address(this));
+        if (balance < totalLocked) revert InsufficientLocked(totalLocked, balance);
+        uint256 surplus = balance - totalLocked;
+        if (amount > surplus) revert InsufficientSurplus(amount, surplus);
+        token.safeTransfer(to, amount);
+    }
+
+    /// @notice Recover any *other* ERC-20 sent here by mistake. The bridged token is excluded
+    ///         on purpose: use `rescueSurplus` for that one.
+    function rescueToken(IERC20 other, address to, uint256 amount) external nonReentrant onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (address(other) == address(token)) revert RescueNotAllowed();
+        if (to == address(0)) revert ZeroAddress();
+        other.safeTransfer(to, amount);
+    }
+
+    /// @dev Escrow counts as user funds, so the remote binding cannot be reset while it is non-zero.
+    function _fundsAtRisk() internal view override returns (uint256) {
+        return totalLocked;
     }
 }
