@@ -20,10 +20,22 @@ need_repo() {
   git rev-parse --git-dir >/dev/null 2>&1 || { echo "error: not inside a git repository" >&2; exit 1; }
 }
 
+clear_hooks_path() {
+  # git ignores .git/hooks while core.hooksPath is set. An older clone may still
+  # point at a folder this repo no longer ships, which would run no gate at all.
+  local hp
+  hp="$(git config --get core.hooksPath || true)"
+  if [ -n "$hp" ]; then
+    git config --unset core.hooksPath
+    echo "cleared core.hooksPath ($hp) so git runs the installed hook again"
+  fi
+}
+
 case "${1:-install}" in
   install)
     need_repo
     [ -f "$SRC" ] || { echo "error: $SRC not found" >&2; exit 1; }
+    clear_hooks_path
     HOOKS="$(git rev-parse --git-dir)/hooks"
     mkdir -p "$HOOKS"
     if [ -f "$HOOKS/pre-push" ] && ! cmp -s "$SRC" "$HOOKS/pre-push"; then
