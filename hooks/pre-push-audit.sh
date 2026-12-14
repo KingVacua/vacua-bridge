@@ -278,8 +278,7 @@ check_lint() {
       while IFS= read -r f; do
         case "$f" in
           *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs|*.css|*.scss|*.json|*.md|*.yaml|*.yml)
-            [ -n "$f" ] && pretty+=("$f")
-            ;;
+            [ -n "$f" ] && pretty+=("$f") ;;
         esac
       done <<< "$CHANGED_FILES"
       if [ "${#pretty[@]}" -gt 0 ]; then
