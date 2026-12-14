@@ -18,6 +18,9 @@ import {ValidatorSet} from "../validators/ValidatorSet.sol";
 ///        (AccessControlDefaultAdminRules). Unpauses, sets limits.
 ///      - PAUSER_ROLE: a fast-response guardian (can be a smaller multisig or monitor). Can
 ///        only pause, never unpause, so a compromised guardian can halt but not drain.
+///      An admin key can still raise the outflow limit, but only after a delay, and a change
+///      must be scheduled on-chain first. A stolen admin key therefore needs two transactions
+///      separated by `RATE_LIMIT_CHANGE_DELAY`, which gives the pauser time to react.
 abstract contract BridgeBase is
     AccessControlDefaultAdminRules,
     Pausable,
@@ -29,14 +32,27 @@ abstract contract BridgeBase is
 
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
 
+    /// @notice Delay between scheduling a looser outflow limit and activating it.
+    uint256 public constant RATE_LIMIT_CHANGE_DELAY = 1 days;
+
     error ZeroAddress();
     error ZeroAmount();
     error WrongRoute();
     error NonceAlreadyProcessed(uint256 nonce);
     error RateLimitExceeded(uint256 requested, uint256 available);
+    error RemoteAlreadySet();
+    error RemoteNotSet();
+    error RemoteNotContract(address remote);
+    error RemoteBridgeNotEmpty(uint256 atRisk);
+    error InvalidRateWindow();
+    error NoPendingRateLimit();
+    error RateLimitChangeTooEarly(uint256 effectiveAt);
 
     event Executed(uint256 indexed nonce, address indexed recipient, uint256 amount, bytes32 digest);
     event RateLimitUpdated(uint256 capacity, uint256 window);
+    event RateLimitChangeScheduled(uint256 capacity, uint256 window, uint256 effectiveAt);
+    event RateLimitChangeCancelled();
+    event RemoteBridgeUpdated(address indexed previous, address indexed current);
 
     /// @notice Attestation authority for inbound messages.
     ValidatorSet public immutable validatorSet;
@@ -44,6 +60,7 @@ abstract contract BridgeBase is
     uint256 public immutable remoteChainId;
 
     /// @notice Counterpart contract on `remoteChainId`. Set once (deploy-order chicken/egg).
+    ///         `resetRemoteBridge` allows an admin fix while the bridge holds no funds.
     address public remoteBridge;
 
     /// @notice Outbound nonce counter for CrossTransfer events emitted by this leg.
@@ -60,8 +77,10 @@ abstract contract BridgeBase is
     uint256 private _rateAvailable;
     uint256 private _rateUpdatedAt;
 
-    error RemoteAlreadySet();
-    error InvalidRateWindow();
+    // Scheduled (looser) limit. Raising the cap is delayed; lowering it is immediate.
+    uint256 public pendingRateCapacity;
+    uint256 public pendingRateWindow;
+    uint256 public pendingRateEffectiveAt;
 
     constructor(
         string memory name_,
@@ -83,11 +102,29 @@ abstract contract BridgeBase is
 
     // ----------------------------------------------------------------- admin
 
-    /// @notice One-time binding to the counterpart contract.
+    /// @notice One-time binding to the counterpart contract. Rejects EOAs, so a typo that
+    ///         points at a wallet is caught here instead of freezing every later unlock.
     function setRemoteBridge(address remote) external onlyRole(DEFAULT_ADMIN_ROLE) {
-        if (remote == address(0)) revert ZeroAddress();
         if (remoteBridge != address(0)) revert RemoteAlreadySet();
+        if (remote == address(0)) revert ZeroAddress();
+        if (remote.code.length == 0) revert RemoteNotContract(remote);
         remoteBridge = remote;
+        emit RemoteBridgeUpdated(address(0), remote);
+    }
+
+    /// @notice Recovery path for a wrong binding. Only usable while this leg holds no funds
+    ///         (`_fundsAtRisk() == 0`), so it can never move value that users own.
+    ///         Pass `address(0)` to clear the binding, then set the correct one.
+    // Zero is allowed here on purpose: it clears the binding.
+    // forge-lint: disable-next-line(missing-zero-check)
+    function resetRemoteBridge(address remote) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (remoteBridge == address(0)) revert RemoteNotSet();
+        uint256 atRisk = _fundsAtRisk();
+        if (atRisk != 0) revert RemoteBridgeNotEmpty(atRisk);
+        if (remote != address(0) && remote.code.length == 0) revert RemoteNotContract(remote);
+        address previous = remoteBridge;
+        remoteBridge = remote;
+        emit RemoteBridgeUpdated(previous, remote);
     }
 
     function pause() external onlyRole(PAUSER_ROLE) {
@@ -98,8 +135,37 @@ abstract contract BridgeBase is
         _unpause();
     }
 
+    /// @notice Tighten the limit now, or schedule a looser one for activation later.
     function setRateLimit(uint256 capacity, uint256 window) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (window == 0) revert InvalidRateWindow();
+        if (capacity <= rateCapacity) {
+            _setRateLimit(capacity, window);
+            return;
+        }
+        pendingRateCapacity = capacity;
+        pendingRateWindow = window;
+        pendingRateEffectiveAt = block.timestamp + RATE_LIMIT_CHANGE_DELAY;
+        emit RateLimitChangeScheduled(capacity, window, pendingRateEffectiveAt);
+    }
+
+    /// @notice Activate a scheduled looser limit after its delay has passed.
+    function activateRateLimit() external onlyRole(DEFAULT_ADMIN_ROLE) {
+        uint256 effectiveAt = pendingRateEffectiveAt;
+        if (effectiveAt == 0) revert NoPendingRateLimit();
+        if (block.timestamp < effectiveAt) revert RateLimitChangeTooEarly(effectiveAt);
+        uint256 capacity = pendingRateCapacity;
+        uint256 window = pendingRateWindow;
+        pendingRateCapacity = 0;
+        pendingRateWindow = 0;
+        pendingRateEffectiveAt = 0;
         _setRateLimit(capacity, window);
+    }
+
+    function cancelRateLimitChange() external onlyRole(DEFAULT_ADMIN_ROLE) {
+        pendingRateCapacity = 0;
+        pendingRateWindow = 0;
+        pendingRateEffectiveAt = 0;
+        emit RateLimitChangeCancelled();
     }
 
     function rateAvailable() public view returns (uint256) {
@@ -115,6 +181,12 @@ abstract contract BridgeBase is
     }
 
     // -------------------------------------------------------------- internal
+
+    /// @notice Value this leg holds for users. A non-zero result blocks `resetRemoteBridge`.
+    /// @dev Both legs override this: the vault returns `totalLocked`, the minter the wrapped supply.
+    function _fundsAtRisk() internal view virtual returns (uint256) {
+        return 0;
+    }
 
     /// @dev Outbound: assign a nonce and emit the event validators observe.
     function _emitOutbound(address recipient, uint256 amount, uint256 targetChainId) internal {
@@ -150,11 +222,14 @@ abstract contract BridgeBase is
         _rateUpdatedAt = block.timestamp;
     }
 
+    /// @dev Keeps the current bucket level instead of refilling to full, so a limit change
+    ///      cannot be used to gain instant outflow headroom.
     function _setRateLimit(uint256 capacity, uint256 window) private {
         if (window == 0) revert InvalidRateWindow();
+        uint256 available = _rateUpdatedAt == 0 ? capacity : rateAvailable();
         rateCapacity = capacity;
         rateWindow = window;
-        _rateAvailable = capacity;
+        _rateAvailable = available > capacity ? capacity : available;
         _rateUpdatedAt = block.timestamp;
         emit RateLimitUpdated(capacity, window);
     }
