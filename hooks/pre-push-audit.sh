@@ -55,7 +55,7 @@ if [ -f "$CONF_FILE" ]; then
   elif [ -n "$(find "$CONF_FILE" -maxdepth 0 -perm -o+w 2>/dev/null)" ]; then
     echo "pre-push-audit: ignoring $CONF_FILE — it is world-writable" >&2
   else
-    # shellcheck disable=SC1091
+    # shellcheck disable=SC1090,SC1091
     . "./$CONF_FILE"
   fi
 fi
@@ -83,7 +83,6 @@ TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 # ── Output helpers ────────────────────────────────────────────────────────────
 say()  { printf '%s\n' "$*"; }
 hdr()  { say ""; say "${B}${BLU}── $* ──${R}"; }
-ok()   { say "  ${GRN}✓${R} $*"; }
 bad()  { say "  ${RED}✗${R} $*"; }
 warn() { say "  ${YLW}!${R} $*"; }
 note() { say "  ${DIM}$*${R}"; }
@@ -357,14 +356,14 @@ check_tests() {
   elif [ -d tests ] && compgen -G "tests/test_*.py" >/dev/null 2>&1 && { [ -x .venv/bin/python ] || command -v python3 >/dev/null 2>&1; }; then
     # Standard-library fallback: a tests/ tree gates the push even when the
     # repo has no Makefile and pytest is not installed (e.g. on CI runners).
-    local py="python3" pypath=""
-    [ -x .venv/bin/python ] && py=".venv/bin/python"
+    local pybin="python3" pypath=""
+    [ -x .venv/bin/python ] && pybin=".venv/bin/python"
     [ -d src ] && pypath="src"
     label="unittest"
     if [ -n "$pypath" ]; then
-      run_step "$TEST_TIMEOUT" env PYTHONPATH="$pypath" "$py" -m unittest discover -s tests -p 'test_*.py'
+      run_step "$TEST_TIMEOUT" env PYTHONPATH="$pypath" "$pybin" -m unittest discover -s tests -p 'test_*.py'
     else
-      run_step "$TEST_TIMEOUT" "$py" -m unittest discover -s tests -p 'test_*.py'
+      run_step "$TEST_TIMEOUT" "$pybin" -m unittest discover -s tests -p 'test_*.py'
     fi
   else
     record WARN "tests" "no test suite detected"
