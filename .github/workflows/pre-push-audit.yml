@@ -1,3 +1,5 @@
+# Purpose: Run the pre-push audit gates in CI.
+# State: live
 # ci-audit.yml — server-side copy of the pre-push audit
 # Copy to .github/workflows/ci-audit.yml so that anything bypassed locally
 # with --no-verify is still caught in CI.
