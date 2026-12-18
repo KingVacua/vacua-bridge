@@ -1,0 +1,26 @@
+name: apply hook update
+on:
+  push:
+    branches:
+      - temp/apply-hook
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Copy canonical hook and push clean branch
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/KingVacua/pre-push-audit/main/hooks/pre-push-audit.sh -o /tmp/hook.sh
+          echo "9beb795f22f275c2072d12c04addf78bc89108cc30b4ce7d77ef5a50f9488c7c  /tmp/hook.sh" | sha256sum -c -
+          cp /tmp/hook.sh hooks/pre-push-audit.sh
+          chmod +x hooks/pre-push-audit.sh
+          git add hooks/pre-push-audit.sh
+          git -c user.name=KingVacua -c user.email=powellmonty13@gmail.com commit -m "Show failing test lines in the pre-push hook output"
+          git push origin HEAD:refs/heads/fix/pre-push-hook-failing-tests
