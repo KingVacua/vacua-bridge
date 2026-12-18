@@ -4,7 +4,7 @@
 #  VacuaInterval · Pre-Push Audit Gate  v1.0.0
 #
 #  A Git pre-push hook that refuses to let a push through until the repository
-#  passes a five-point audit:
+#  passes a six-point audit:
 #
 #    [1] merge conflicts  — no unmerged paths, no leftover conflict markers,
 #                           no merge/cherry-pick/revert in progress, and a
@@ -15,6 +15,9 @@
 #    [4] linters          — npm lint / eslint / prettier / ruff / flake8 /
 #                           golangci-lint / go vet / shellcheck on pushed files
 #    [5] tests            — npm test / make test / pytest / unittest / go test / cargo test
+#    [6] headless checks  — the Godot play-through and play-guide drift checks,
+#                           when both game check scripts exist and a Godot
+#                           binary is on PATH or in GODOT_BIN; skipped otherwise
 #
 #  Usage (automatic):  installed as .git/hooks/pre-push by install.sh
 #  Usage (manual):     hooks/pre-push-audit.sh --check
@@ -39,8 +42,10 @@ WARN_UNTRACKED=1      # warn (don't block) on untracked files
 BLOCK_BEHIND=1        # block push when local branch is behind remote
 BLOCK_LINT=1          # block push when linters fail
 BLOCK_TESTS=1         # block push when the test suite fails
+BLOCK_GODOT=1         # block push when an available Godot headless check fails
 TEST_TIMEOUT=600      # test suite timeout, seconds
 LINT_TIMEOUT=300      # per-linter timeout, seconds
+GODOT_TIMEOUT=420     # headless play-through check timeout, seconds
 LOG_ENABLED=1
 # --git-dir, not ".git": in a worktree .git is a file, not a directory.
 LOG_FILE="$(git rev-parse --git-dir 2>/dev/null || echo .git)/pre-push-audit.log"
@@ -62,13 +67,14 @@ fi
 
 # ── Break-glass environment switches (in addition to git push --no-verify) ───
 if [ "${PRE_PUSH_AUDIT_SKIP:-0}" = "1" ]; then
-  BLOCK_CONFLICTS=0; BLOCK_UNCOMMITTED=0; BLOCK_BEHIND=0; BLOCK_LINT=0; BLOCK_TESTS=0
+  BLOCK_CONFLICTS=0; BLOCK_UNCOMMITTED=0; BLOCK_BEHIND=0; BLOCK_LINT=0; BLOCK_TESTS=0; BLOCK_GODOT=0
 fi
 [ "${PRE_PUSH_AUDIT_SKIP_CONFLICTS:-0}" = "1" ] && BLOCK_CONFLICTS=0
 [ "${PRE_PUSH_AUDIT_SKIP_CLEAN:-0}"    = "1" ] && BLOCK_UNCOMMITTED=0
 [ "${PRE_PUSH_AUDIT_SKIP_BEHIND:-0}"  = "1" ] && BLOCK_BEHIND=0
 [ "${PRE_PUSH_AUDIT_SKIP_LINT:-0}"    = "1" ] && BLOCK_LINT=0
 [ "${PRE_PUSH_AUDIT_SKIP_TESTS:-0}"   = "1" ] && BLOCK_TESTS=0
+[ "${PRE_PUSH_AUDIT_SKIP_GODOT:-0}"   = "1" ] && BLOCK_GODOT=0
 
 # ── Terminal colors (disabled when not a TTY) ────────────────────────────────
 if [ -t 1 ]; then
@@ -489,6 +495,52 @@ check_tests() {
   fi
 }
 
+# ── Gate 6: headless Godot checks ─────────────────────────────────────────────
+check_headless_checks() {
+  local godot_bin="${GODOT_BIN:-}"
+  if [ -z "$godot_bin" ]; then
+    godot_bin="$(command -v godot || command -v godot4 || true)"
+  fi
+  if [ -z "$godot_bin" ]; then
+    record SKIP "play through" "godot not found (set GODOT_BIN to run it)"
+    record SKIP "guide drift" "godot not found (set GODOT_BIN to run it)"
+    return 0
+  fi
+  if [ ! -f "game/tests/play_through_check.gd" ] || [ ! -f "game/tests/guide_drift_check.gd" ]; then
+    record SKIP "play through" "game checks not found"
+    record SKIP "guide drift" "game checks not found"
+    return 0
+  fi
+  local failed=0
+  run_step "$GODOT_TIMEOUT" "$godot_bin" --headless --path game --script res://tests/play_through_check.gd
+  if [ "$STEP_STATUS" -eq 0 ] && grep -q "PLAY THROUGH OK" "$STEP_OUT"; then
+    record PASS "play through" "play through check passed"
+  else
+    failed=1
+    if [ "$STEP_STATUS" -eq 124 ]; then
+      record FAIL "play through" "timed out after ${GODOT_TIMEOUT}s"
+    else
+      record FAIL "play through" "godot exited $STEP_STATUS"
+    fi
+    bad "play through check failed:"
+    show_failures "$STEP_OUT" 20
+  fi
+  run_step "$GODOT_TIMEOUT" "$godot_bin" --headless --path game --script res://tests/guide_drift_check.gd
+  if [ "$STEP_STATUS" -eq 0 ] && grep -q "GUIDE OK" "$STEP_OUT"; then
+    record PASS "guide drift" "play guide drift check passed"
+  else
+    failed=1
+    if [ "$STEP_STATUS" -eq 124 ]; then
+      record FAIL "guide drift" "timed out after ${GODOT_TIMEOUT}s"
+    else
+      record FAIL "guide drift" "godot exited $STEP_STATUS"
+    fi
+    bad "play guide drift check failed:"
+    show_failures "$STEP_OUT" 20
+  fi
+  return "$failed"
+}
+
 # ── Audit log (one JSON line per attempt) ─────────────────────────────────────
 log_attempt() {  # log_attempt <allowed|blocked>
   [ "$LOG_ENABLED" = "1" ] || return 0
@@ -616,9 +668,10 @@ main() {
     fi
   fi
 
-  # Gates 4 & 5
+  # Gates 4, 5 & 6
   if [ "$BLOCK_LINT"  = "1" ]; then check_lint;  else record SKIP "linters" "disabled by config"; fi
   if [ "$BLOCK_TESTS" = "1" ]; then check_tests; else record SKIP "tests"   "disabled by config"; fi
+  if [ "$BLOCK_GODOT" = "1" ]; then check_headless_checks; else record SKIP "play through" "disabled by config"; record SKIP "guide drift" "disabled by config"; fi
 
   print_summary
 
