@@ -124,6 +124,112 @@ show_tail() {  # show_tail <file> [lines]
   tail -n "${2:-20}" "$1" 2>/dev/null | sed 's/^/      /'
 }
 
+show_failures() {  # show_failures <file> [lines]
+  # Pull the failing test names and a short reason out of the captured output.
+  # Fall back to the tail when the runner printed no line we can recognise.
+  local file="$1" limit="${2:-20}" found
+  found="$(awk -v limit="$limit" '
+    function trim(s) { gsub(/^[ \t]+/, "", s); gsub(/[ \t]+$/, "", s); return s }
+    function short(s) { s = trim(s); if (length(s) > 220) s = substr(s, 1, 217) "..."; return s }
+    function flush() {
+      if (pending != "") {
+        if (reason != "") single[++single_n] = short(pending " \342\200\224 " reason)
+        else single[++single_n] = short(pending)
+        pending = ""; reason = ""
+      }
+    }
+    function flush_section() {
+      if (sec_name != "") {
+        if (sec_reason != "") sec[++sec_n] = short(sec_name " \342\200\224 " sec_reason)
+        else sec[++sec_n] = short(sec_name)
+        sec_name = ""; sec_reason = ""; in_sec = 0
+      }
+    }
+    BEGIN { pending = ""; reason = ""; sec_name = ""; sec_reason = ""; in_sec = 0; single_n = 0; sec_n = 0; sum_n = 0 }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      t = trim(line)
+      # pytest failure section heading: underscores around a test name.
+      if (line ~ /^[ \t]*_{3,}.*_{3,}[ \t]*$/ && line !~ /^[ \t]*_{3,}[ \t]*$/) {
+        flush(); flush_section()
+        h = t
+        gsub(/^_+[ \t]*/, "", h); gsub(/[ \t]*_+$/, "", h)
+        if (h != "") { sec_name = h; sec_reason = ""; in_sec = 1 }
+        next
+      }
+      if (in_sec && sec_reason == "") {
+        if (line ~ /^[ \t]*E[ \t]+/) {
+          r = t; sub(/^E[ \t]+/, "", r); sec_reason = r; flush_section(); next
+        }
+        if (line ~ /^[ \t]*[A-Za-z_][A-Za-z0-9_.]*(Error|Exception|Failure)(:|$)/) {
+          sec_reason = t; flush_section(); next
+        }
+      }
+      # pytest and other single-line failure summaries.
+      if (line ~ /^[ \t]*(FAILED|ERROR)[ \t]+[^ (]/ || line ~ /^[ \t]*test [^ ]+ \.\.\. FAILED/) {
+        flush()
+        sum_type[++sum_n] = (t ~ /^ERROR /) ? "ERROR" : "FAILED"
+        sum[sum_n] = short(t)
+        next
+      }
+      # unittest failure or error header.
+      if (line ~ /^[ \t]*(FAIL|ERROR):[ \t]+/) {
+        flush()
+        pending = t
+        next
+      }
+      # go test failure header.
+      if (line ~ /^[ \t]*--- FAIL:/) {
+        flush()
+        pending = t
+        next
+      }
+      # jest verbose failure header.
+      if (line ~ /^[ \t]*\342\227\217[ \t]+/) {
+        flush()
+        pending = t
+        next
+      }
+      if (pending != "" && reason == "") {
+        # unittest prints the exception after the traceback.
+        if (line ~ /^[ \t]*[A-Za-z_][A-Za-z0-9_.]*(Error|Exception|Failure)(:|$)/) {
+          reason = t
+          flush()
+          next
+        }
+        # go test prints file:line: message on the next line.
+        if (pending ~ /^--- FAIL:/ && line ~ /^[ \t]+[^ \t].*:[0-9]+:/) {
+          reason = t
+          flush()
+          next
+        }
+        # jest prints Expected/Received or the error type.
+        if (pending ~ /^\342\227\217/ && line ~ /^[ \t]*(Expected|Received|Error|TypeError):/) {
+          reason = t
+          flush()
+          next
+        }
+      }
+    }
+    END {
+      flush(); flush_section()
+      n = 0
+      for (i = 1; i <= sec_n && n < limit; i++) { print sec[i]; n++ }
+      for (i = 1; i <= single_n && n < limit; i++) { print single[i]; n++ }
+      for (i = 1; i <= sum_n && n < limit; i++) {
+        if (sec_n > 0 && sum_type[i] != "ERROR") continue
+        print sum[i]; n++
+      }
+    }
+  ' "$file" 2>/dev/null)"
+  if [ -n "$found" ]; then
+    printf '%s\n' "$found" | sed 's/^/      /'
+  else
+    show_tail "$file" 30
+  fi
+}
+
 to_commit() {  # resolve any sha-ish to a commit sha, or empty
   git rev-parse --verify --quiet "$1^{commit}" 2>/dev/null || true
 }
@@ -378,8 +484,8 @@ check_tests() {
       label="$label (timed out after ${TEST_TIMEOUT}s)"
     fi
     record FAIL "tests" "$label exited $STEP_STATUS"
-    bad "$label failed — output tail:"
-    show_tail "$STEP_OUT" 30
+    bad "$label failed — failing tests:"
+    show_failures "$STEP_OUT" 20
   fi
 }
 
