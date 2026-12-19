@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -81,8 +83,17 @@ class PlainArgumentParser(argparse.ArgumentParser):
         raise ValueError(_short(message, 240))
 
 
+def _redact(value):
+    text = str("" if value is None else value)
+    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+        secret = os.environ.get(key, "")
+        if secret and len(secret) >= 4:
+            text = text.replace(secret, "[redacted]")
+    return re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,})\b", "[redacted]", text)
+
+
 def _short(value, limit=160):
-    text = " ".join(str("" if value is None else value).split())
+    text = " ".join(_redact(value).split())
     if len(text) > limit:
         text = text[: max(0, limit - 3)].rstrip() + "..."
     return text
@@ -93,6 +104,34 @@ def _inside(root, path):
         return os.path.commonpath([os.path.realpath(root), os.path.realpath(path)]) == os.path.realpath(root)
     except ValueError:
         return False
+
+
+def acquire_state_lock(path):
+    """Take a non-blocking lock shared by both self-check scripts."""
+    key = hashlib.sha256(os.path.realpath(os.path.abspath(path)).encode("utf-8")).hexdigest()[:32]
+    lock_path = os.path.join(tempfile.gettempdir(), "kingvacua-scheduler-%s.lock" % key)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as error:
+        raise InputError(path, "cannot open state lock (%s)" % (error.strerror or error)) from error
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError as error:
+        os.close(fd)
+        raise InputError(path, "cannot lock state (%s)" % (error.strerror or error)) from error
+    return fd
+
+
+def release_state_lock(fd):
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _read_text(path, base=None):
@@ -119,17 +158,22 @@ def _write_text(path, text, base=None):
     if base is not None and not _inside(base, path):
         raise InputError(path, "resolves outside the repository")
     folder = os.path.dirname(os.path.abspath(path))
-    os.makedirs(folder, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(prefix=".tmp-", dir=folder)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(prefix=".tmp-", dir=folder)
+    except OSError as error:
+        raise InputError(path, "cannot be written (%s)" % (error.strerror or error)) from error
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
         os.replace(temp_path, path)
-    except Exception:
+    except Exception as error:
         try:
             os.unlink(temp_path)
         except OSError:
             pass
+        if isinstance(error, OSError):
+            raise InputError(path, "cannot be written (%s)" % (error.strerror or error)) from error
         raise
 
 
@@ -242,6 +286,64 @@ def period_minutes(cron, now):
     return int(gaps[len(gaps) // 2])
 
 
+def schedule_problem(text):
+    """Reject unsupported time zone or unknown fields in the schedule block."""
+    if re.search(r"^\s*(?:export\s+)?CRON_TZ\s*[:=]", text, re.MULTILINE):
+        return "has a time zone field; scheduled cron is UTC only"
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not re.match(r"^\s*schedule:\s*(?:#.*)?$", line):
+            continue
+        base_indent = len(line) - len(line.lstrip(" "))
+        for item in lines[index + 1:]:
+            stripped = item.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(item) - len(item.lstrip(" "))
+            if indent < base_indent or (indent == base_indent and not stripped.startswith("- ")):
+                break
+            if stripped.startswith("- cron:") or stripped.startswith("cron:"):
+                continue
+            if re.search(r"\b(?:CRON_TZ|timezone|tz)\b", stripped, re.IGNORECASE):
+                return "has a time zone field; scheduled cron is UTC only"
+            return "has an unknown schedule field %s" % _short(stripped, 60)
+    return ""
+
+
+def script_problem(text, root):
+    """Refuse a scheduled workflow that names a missing or non-executable script."""
+    checks = (
+        (r"\bnode\s+(jobs/[A-Za-z0-9_./-]+)", False),
+        (r"\bpython3?\s+(\.github/[A-Za-z0-9_./-]+)", False),
+        (r"\b(?:bash|sh)\s+(hooks/[A-Za-z0-9_./-]+)", False),
+        (r"(?m)^\s*(?:-\s*)?run:\s*(\.[A-Za-z0-9_./-]+)", True),
+    )
+    for pattern, must_execute in checks:
+        for match in re.finditer(pattern, text):
+            rel = match.group(1)
+            path = os.path.abspath(os.path.join(root, rel))
+            if not _inside(root, path):
+                return "names a script outside the repository: %s" % _short(rel, 120)
+            if not os.path.isfile(path):
+                return "names a script that does not exist: %s" % _short(rel, 120)
+            if must_execute and not os.access(path, os.X_OK):
+                return "names a script that is not executable: %s" % _short(rel, 120)
+    return ""
+
+
+def cron_problem(cron, now):
+    fields = cron.split()
+    if len(fields) != 5:
+        return "cron must have 5 fields, got %d" % len(fields)
+    try:
+        times = occurrences(cron, now - dt.timedelta(days=70), days=140)
+    except (TypeError, ValueError, OverflowError) as error:
+        return _short(error, 120)
+    if len(times) < 2:
+        return "cron has fewer than two firing times"
+    return ""
+
+
 def _note_error(errors, rel, reason):
     if errors is not None:
         errors.append((rel, reason))
@@ -293,6 +395,12 @@ def scheduled_workflows(root, now, errors=None):
             continue
         if not SCHEDULE_LINE.search(text):
             continue
+        problem = schedule_problem(text)
+        if not problem:
+            problem = script_problem(text, root)
+        if problem:
+            _note_error(errors, rel, problem)
+            continue
         crons = [cron.strip() for cron in CRON_LINE.findall(text)]
         if not crons:
             _note_error(errors, rel, "has a schedule trigger with no cron line")
@@ -303,6 +411,15 @@ def scheduled_workflows(root, now, errors=None):
                 unique.append(cron)
         if len(unique) != len(crons):
             _note_error(errors, rel, "has a duplicate cron line")
+            continue
+        bad_cron = ""
+        for cron in unique:
+            bad_cron = cron_problem(cron, now)
+            if bad_cron:
+                break
+        if bad_cron:
+            _note_error(errors, rel, "has a cron line that cannot be read (%s)" % bad_cron)
+            continue
         periods = [period_minutes(cron, now) for cron in unique]
         if not periods or any(period <= 0 for period in periods):
             _note_error(errors, rel, "has a cron line that cannot be read")
@@ -407,6 +524,9 @@ def load_state(path, root=None, now=None):
         raise InputError(path, "is not valid JSON")
     if not isinstance(loaded, dict):
         raise InputError(path, "must be a JSON object")
+    unknown = sorted(set(loaded) - {"reruns", "dispatches"})
+    if unknown:
+        raise InputError(path, "has an unknown field %s" % _short(unknown[0], 60))
     now = now or dt.datetime.now(dt.timezone.utc)
     for key in ("reruns", "dispatches"):
         value = loaded.get(key)
@@ -420,9 +540,6 @@ def load_state(path, root=None, now=None):
                 raise InputError(path, "has an unreadable or future timestamp for %s" % _short(entry_key, 60))
             clean[entry_key] = stamp.strip()
         state[key] = clean
-    for key, value in loaded.items():
-        if key not in state:
-            state[key] = value
     return state
 
 
@@ -477,6 +594,17 @@ def run(args, now=None, client=None):
     if not os.path.isdir(root):
         print("Error: %s: is not a directory" % root, file=sys.stderr)
         return 0
+    lock = acquire_state_lock(args.state)
+    if lock is None:
+        print("heal: skipped: another run holds the state lock.")
+        return 0
+    try:
+        return _run_locked(args, now, client, repo, root)
+    finally:
+        release_state_lock(lock)
+
+
+def _run_locked(args, now, client, repo, root):
     workflow_errors = []
     workflows = scheduled_workflows(root, now, workflow_errors)
     for rel, reason in workflow_errors:
@@ -487,7 +615,7 @@ def run(args, now=None, client=None):
         state = trim_state(load_state(args.state, root, now))
     except InputError as error:
         print("Error: %s: %s" % (error.path, error.reason), file=sys.stderr)
-        return 0
+        return 1
     raw_cooldown = getattr(args, "cooldown_minutes", DEFAULT_COOLDOWN_MINUTES)
     try:
         if isinstance(raw_cooldown, bool):
@@ -497,7 +625,7 @@ def run(args, now=None, client=None):
             raise ValueError("range")
     except (TypeError, ValueError):
         print("Error: cooldown minutes must be a whole number from 0 to 10080", file=sys.stderr)
-        return 0
+        return 1
     self_file = self_workflow_file(getattr(args, "self_workflow", ""))
     self_name = (getattr(args, "self_name", "") or "").strip()
     dispatched = set()
@@ -521,10 +649,11 @@ def run(args, now=None, client=None):
                 try:
                     save_state(args.state, state, root)
                 except (InputError, OSError) as error:
-                    print("Error: %s: cannot save state (%s)" % (args.state, error), file=sys.stderr)
+                    print("Error: %s: cannot save state (%s)" % (args.state, _short(error, 300)), file=sys.stderr)
+                    return 1
             return 0
         except Exception as error:  # noqa: BLE001 - a repair miss must not fail the check
-            print("heal: cannot read runs for %s (%s); skipped." % (workflow["name"], error))
+            print("heal: cannot read runs for %s (%s); skipped." % (workflow["name"], _short(error, 300)))
             continue
         if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
             print("Error: %s: runs response for %s is not a list" % (workflow["path"], workflow["name"]), file=sys.stderr)
@@ -580,10 +709,11 @@ def run(args, now=None, client=None):
                 try:
                     save_state(args.state, state, root)
                 except (InputError, OSError) as error:
-                    print("Error: %s: cannot save state (%s)" % (args.state, error), file=sys.stderr)
+                    print("Error: %s: cannot save state (%s)" % (args.state, _short(error, 300)), file=sys.stderr)
+                    return 1
             return 0
         except Exception as error:  # noqa: BLE001 - a repair miss must not fail the check
-            print("heal: dispatch failed for %s (%s); skipped." % (workflow["name"], error))
+            print("heal: dispatch failed for %s (%s); skipped." % (workflow["name"], _short(error, 300)))
             continue
         stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         state["dispatches"][key] = stamp
@@ -593,8 +723,8 @@ def run(args, now=None, client=None):
         try:
             save_state(args.state, trim_state(state), root)
         except (InputError, OSError) as error:
-            print("Error: %s: cannot save state (%s)" % (args.state, error), file=sys.stderr)
-            return 0
+            print("Error: %s: cannot save state (%s)" % (args.state, _short(error, 300)), file=sys.stderr)
+            return 1
         print("heal: %s is %d minutes old; dispatched." % (workflow["name"], age))
     return 0
 
@@ -623,7 +753,7 @@ def main(argv=None):
     try:
         return run(args, client=Client(token))
     except Exception as error:  # noqa: BLE001 - a repair miss must not fail the check
-        print("heal: cannot dispatch missed schedules (%s); skipped." % error)
+        print("heal: cannot dispatch missed schedules (%s); skipped." % _short(error, 300))
         return 0
 
 
