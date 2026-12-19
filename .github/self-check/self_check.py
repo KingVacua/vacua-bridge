@@ -39,7 +39,9 @@ import json
 import os
 import re
 import sys
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -50,7 +52,10 @@ KEEPALIVE_PATH = ".github/keepalive.md"
 MAX_HEALS_PER_RUN = 6
 MAX_STATE_ENTRIES = 400
 EXIT_API_LIMIT = 3
+MAX_INPUT_BYTES = 1024 * 1024
+MIN_TIME = dt.datetime(2000, 1, 1, tzinfo=dt.timezone.utc)
 FAILED = ("failure", "timed_out", "startup_failure")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 CRON_LINE = re.compile(r"^\s*-\s*cron:\s*['\"]?([^'\"#\n]+?)['\"]?\s*(?:#.*)?$", re.MULTILINE)
 NAME_LINE = re.compile(r"^name:\s*(.+?)\s*$", re.MULTILINE)
 
@@ -63,16 +68,111 @@ class NotFound(RuntimeError):
     """A write target was not found (HTTP 404)."""
 
 
+class InputError(ValueError):
+    """One input file cannot be read or used safely."""
+
+    def __init__(self, path, reason):
+        super().__init__("%s: %s" % (path, reason))
+        self.path = path
+        self.reason = reason
+
+
+class PlainArgumentParser(argparse.ArgumentParser):
+    """Argument parser whose errors become one plain Error line."""
+
+    def error(self, message):
+        raise ValueError(_short(message, 240))
+
+
+def _short(value, limit=160):
+    text = " ".join(str("" if value is None else value).split())
+    if len(text) > limit:
+        text = text[: max(0, limit - 3)].rstrip() + "..."
+    return text
+
+
+def _inside(root, path):
+    try:
+        return os.path.commonpath([os.path.realpath(root), os.path.realpath(path)]) == os.path.realpath(root)
+    except ValueError:
+        return False
+
+
+def _read_text(path, base=None):
+    """Read one UTF-8 file with a size cap and no outside symlink."""
+    if base is not None and not _inside(base, path):
+        raise InputError(path, "resolves outside the repository")
+    if not os.path.lexists(path):
+        raise InputError(path, "is missing")
+    if not os.path.isfile(path):
+        raise InputError(path, "is not a regular file")
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(MAX_INPUT_BYTES + 1)
+    except OSError as error:
+        raise InputError(path, "cannot be read (%s)" % (error.strerror or error))
+    if len(raw) > MAX_INPUT_BYTES:
+        raise InputError(path, "is larger than the %d-byte size limit" % MAX_INPUT_BYTES)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise InputError(path, "is not valid UTF-8 text")
+
+
+def _write_text(path, text, base=None):
+    """Write one UTF-8 file atomically inside its own folder."""
+    if base is not None and not _inside(base, path):
+        raise InputError(path, "resolves outside the repository")
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix=".tmp-", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_time(value, now=None):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=dt.timezone.utc)
+    moment = moment.astimezone(dt.timezone.utc)
+    if moment < MIN_TIME:
+        return None
+    if now is not None and moment > now + dt.timedelta(minutes=1):
+        return None
+    return moment
+
+
 # --- the maintenance window ------------------------------------------------
 
 
 def parse_window(text):
     """Return (start, end) minutes of the day for 'HH:MM-HH:MM'."""
+    if not isinstance(text, str):
+        raise ValueError("window must look like 02:00-03:00, got %r" % text)
     match = re.fullmatch(r"(\d{2}):(\d{2})-(\d{2}):(\d{2})", text.strip())
     if not match:
         raise ValueError("window must look like 02:00-03:00, got %r" % text)
-    start = int(match.group(1)) * 60 + int(match.group(2))
-    end = int(match.group(3)) * 60 + int(match.group(4))
+    values = [int(match.group(index)) for index in range(1, 5)]
+    if values[0] > 23 or values[2] > 23 or values[1] > 59 or values[3] > 59:
+        raise ValueError("window time is out of range %r" % text)
+    start = values[0] * 60 + values[1]
+    end = values[2] * 60 + values[3]
     return start, end
 
 
@@ -111,18 +211,32 @@ def in_window(now, window, tz=DEFAULT_TZ):
 
 def expand(field, low, high):
     out = set()
-    for part in field.split(","):
+    text = str(field).strip()
+    if not text:
+        raise ValueError("empty cron field")
+    for part in text.split(","):
         step = 1
         if "/" in part:
             part, step_text = part.split("/", 1)
+            if not step_text.isdigit() or int(step_text) <= 0:
+                raise ValueError("bad cron step %r" % step_text)
             step = int(step_text)
         if part == "*":
             first, last = low, high
         elif "-" in part:
-            first, last = (int(value) for value in part.split("-", 1))
+            bits = part.split("-", 1)
+            if not all(bit.isdigit() for bit in bits):
+                raise ValueError("bad cron range %r" % part)
+            first, last = int(bits[0]), int(bits[1])
         else:
+            if not part.isdigit():
+                raise ValueError("bad cron value %r" % part)
             first = last = int(part)
+        if first < low or last > high or first > last:
+            raise ValueError("cron value out of range %r" % part)
         out.update(range(first, last + 1, step))
+    if not out:
+        raise ValueError("cron field is empty")
     return out
 
 
@@ -160,7 +274,10 @@ def occurrences(cron, start, days=70):
 
 def period_minutes(cron, now):
     """Median gap between two runs, in minutes."""
-    times = occurrences(cron, now - dt.timedelta(days=70), days=140)
+    try:
+        times = occurrences(cron, now - dt.timedelta(days=70), days=140)
+    except (TypeError, ValueError, OverflowError):
+        return 0
     if len(times) < 2:
         return 0
     gaps = sorted((later - earlier).total_seconds() / 60 for earlier, later in zip(times, times[1:]))
@@ -171,29 +288,79 @@ def crons_of(text):
     return [cron.strip() for cron in CRON_LINE.findall(text)]
 
 
-def scheduled_workflows(root, now):
-    """Every scheduled workflow in this checkout, with its period."""
+def _note_error(errors, rel, reason):
+    if errors is not None:
+        errors.append((rel, reason))
+    else:
+        print("Error: %s: %s" % (rel, reason), file=sys.stderr)
+
+
+def scheduled_workflows(root, now, errors=None):
+    """Every scheduled workflow in this checkout, one entry per workflow file."""
+    root = os.path.abspath(root)
     folder = os.path.join(root, ".github", "workflows")
+    base_rel = ".github/workflows"
     out = []
-    if not os.path.isdir(folder):
+    if not os.path.lexists(folder):
+        _note_error(errors, base_rel, "workflows folder is missing")
         return out
-    for filename in sorted(os.listdir(folder)):
+    if not _inside(root, folder):
+        _note_error(errors, base_rel, "workflows folder resolves outside the repository")
+        return out
+    if not os.path.isdir(folder):
+        _note_error(errors, base_rel, "workflows folder is not a directory")
+        return out
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError as error:
+        _note_error(errors, base_rel, "workflows folder cannot be read (%s)" % (error.strerror or error))
+        return out
+    for filename in names:
         if not filename.endswith((".yml", ".yaml")):
             continue
-        with open(os.path.join(folder, filename), encoding="utf-8") as handle:
-            text = handle.read()
+        rel = base_rel + "/" + filename
+        path = os.path.join(folder, filename)
+        if not _inside(root, path):
+            _note_error(errors, rel, "resolves outside the repository")
+            continue
+        try:
+            text = _read_text(path, base=root)
+        except InputError as error:
+            _note_error(errors, rel, error.reason)
+            continue
+        if "\x00" in text:
+            _note_error(errors, rel, "contains a NUL byte")
+            continue
+        if any(re.match(r"^[ ]*\t", line) for line in text.splitlines()):
+            _note_error(errors, rel, "has tab indentation; YAML indentation must use spaces")
+            continue
         if "schedule:" not in text:
+            continue
+        crons = crons_of(text)
+        if not crons:
+            _note_error(errors, rel, "has a schedule trigger with no cron line")
+            continue
+        unique = []
+        for cron in crons:
+            if cron not in unique:
+                unique.append(cron)
+        if len(unique) != len(crons):
+            _note_error(errors, rel, "has a duplicate cron line")
+        periods = [period_minutes(cron, now) for cron in unique]
+        if not periods or any(period <= 0 for period in periods):
+            _note_error(errors, rel, "has a cron line that cannot be read")
             continue
         match = NAME_LINE.search(text)
         name = match.group(1).strip().strip("'\"") if match else filename
-        for cron in crons_of(text):
-            out.append({
-                "name": name,
-                "file": filename,
-                "path": ".github/workflows/" + filename,
-                "cron": cron,
-                "period_minutes": period_minutes(cron, now),
-            })
+        name = _short(name, 120) or filename
+        out.append({
+            "name": name,
+            "file": filename,
+            "path": base_rel + "/" + filename,
+            "cron": unique[0],
+            "crons": unique,
+            "period_minutes": min(periods),
+        })
     return out
 
 
@@ -257,43 +424,93 @@ def newest_main_run(runs):
     return runs[0] if runs else None
 
 
+def _run_id(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    text = str(value).strip()
+    return text if text and not isinstance(value, (dict, list)) else None
+
+
 def assess(repo, workflows, runs, now):
-    """Compare this repo's scheduled workflows with its newest runs."""
-    newest = newest_main_run(runs)
-    by_file = {}
+    """Compare this repo's scheduled workflows with its newest valid runs."""
+    skipped = []
+    if not isinstance(runs, list):
+        skipped.append({"workflow": "-", "reason": "runs response is not a list"})
+        runs = []
+    valid = []
+    seen_ids = set()
     for run in runs:
-        path = run.get("path") or ""
-        if path.endswith((".yml", ".yaml")):
-            by_file.setdefault(path, run)
+        if not isinstance(run, dict):
+            skipped.append({"workflow": "-", "reason": "skipped a run that is not an object"})
+            continue
+        path = run.get("path")
+        if not isinstance(path, str) or not path.endswith((".yml", ".yaml")):
+            skipped.append({"workflow": "-", "reason": "skipped a run with an unreadable workflow path"})
+            continue
+        run_id = _run_id(run.get("id"))
+        if run_id is None:
+            skipped.append({"workflow": _short(path, 120), "reason": "skipped a run with no readable id"})
+            continue
+        key = str(run_id)
+        if key in seen_ids:
+            skipped.append({"workflow": _short(path, 120), "reason": "skipped duplicate run id %s" % key})
+            continue
+        conclusion = run.get("conclusion")
+        if conclusion is not None and not isinstance(conclusion, str):
+            skipped.append({"workflow": _short(path, 120), "reason": "skipped a run with an unreadable conclusion"})
+            continue
+        raw_started = run.get("created_at")
+        if raw_started is None or raw_started == "":
+            raw_started = run.get("run_started_at")
+        started = _parse_time(raw_started, now) if raw_started not in (None, "") else None
+        if started is None:
+            skipped.append({"workflow": _short(path, 120), "reason": "skipped a run with an unreadable or future timestamp"})
+            continue
+        seen_ids.add(key)
+        age = int((now - started).total_seconds() / 60)
+        valid.append((run, age, started))
+
+    newest = valid[0][0] if valid else None
+    by_file = {}
+    for run, age, started in valid:
+        by_file.setdefault(run["path"], (run, age, started))
     late, failed = [], []
     for workflow in workflows:
-        run = by_file.get(workflow["path"])
-        if run is None:
+        found = by_file.get(workflow["path"])
+        if found is None:
             late.append({"workflow": workflow["name"], "file": workflow["file"], "last": None, "reason": "no run on main"})
             continue
-        started = run.get("created_at") or run.get("run_started_at") or ""
-        age = None
-        if started:
-            try:
-                age = int((now - dt.datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds() / 60)
-            except ValueError:
-                age = None
+        run, age, started = found
         if run.get("conclusion") in FAILED:
             failed.append({"workflow": workflow["name"], "run_id": run["id"], "conclusion": run["conclusion"]})
-        elif age is not None and workflow["period_minutes"] and age > 2 * workflow["period_minutes"]:
-            late.append({"workflow": workflow["name"], "file": workflow["file"], "last": started, "reason": "quiet for %d minutes" % age})
+        elif workflow["period_minutes"] and age > 2 * workflow["period_minutes"]:
+            late.append({
+                "workflow": workflow["name"],
+                "file": workflow["file"],
+                "last": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "reason": "quiet for %d minutes" % age,
+            })
+    newest_summary = None
+    if newest is not None:
+        name = newest.get("name")
+        sha = newest.get("head_sha")
+        conclusion = newest.get("conclusion") or newest.get("status")
+        started_at = newest.get("created_at")
+        newest_summary = {
+            "workflow": _short(name, 120) if isinstance(name, str) else None,
+            "sha": sha[:7] if isinstance(sha, str) else "",
+            "conclusion": _short(conclusion, 60) if isinstance(conclusion, str) else None,
+            "started_at": _short(started_at, 60) if isinstance(started_at, str) else None,
+        }
     return {
         "repo": repo,
-        "newest": None if newest is None else {
-            "workflow": newest.get("name"),
-            "sha": (newest.get("head_sha") or "")[:7],
-            "conclusion": newest.get("conclusion") or newest.get("status"),
-            "started_at": newest.get("created_at"),
-        },
+        "newest": newest_summary,
         "late": late,
         "failed": failed,
         "healed": [],
-        "skipped": [],
+        "skipped": skipped,
     }
 
 
@@ -308,8 +525,22 @@ def enable_disabled(client, repo, workflows, state, now, skipped=None, limit=MAX
         healed = []
     if limit <= 0:
         return healed
+    if not isinstance(state, dict) or not isinstance(state.get("dispatches"), dict):
+        raise ValueError("state is not an object with a dispatches object")
     listing = client.get("/repos/%s/actions/workflows?per_page=100" % repo) or {}
-    by_file = {item.get("path"): item for item in listing.get("workflows", []) if isinstance(item, dict)}
+    if not isinstance(listing, dict) or not isinstance(listing.get("workflows"), list):
+        if skipped is not None:
+            skipped.append({"workflow": "-", "reason": "workflow listing is not a list"})
+        return healed
+    by_file = {}
+    for item in listing["workflows"]:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        state_name = item.get("state")
+        if not isinstance(path, str) or not isinstance(state_name, str):
+            continue
+        by_file[path] = item
     performed = 0
     for workflow in workflows:
         if performed >= limit:
@@ -317,11 +548,16 @@ def enable_disabled(client, repo, workflows, state, now, skipped=None, limit=MAX
         item = by_file.get(workflow["path"])
         if not item or item.get("state") != "disabled_inactivity":
             continue
+        item_id = _run_id(item.get("id"))
+        if item_id is None:
+            if skipped is not None:
+                skipped.append({"workflow": workflow["name"], "reason": "workflow has no readable id"})
+            continue
         key = "%s|%s|enable" % (repo, workflow["file"])
         if key in state["dispatches"]:
             continue
         try:
-            client.put("/repos/%s/actions/workflows/%s/enable" % (repo, item["id"]))
+            client.put("/repos/%s/actions/workflows/%s/enable" % (repo, urllib.parse.quote(str(item_id), safe="")))
         except NotFound as error:
             if skipped is not None:
                 skipped.append({"workflow": workflow["name"], "reason": str(error)})
@@ -335,15 +571,21 @@ def enable_disabled(client, repo, workflows, state, now, skipped=None, limit=MAX
 
 def heal(client, report, state, now):
     """One re-run or one dispatch per problem. Never the same thing twice."""
+    if not isinstance(state, dict) or not isinstance(state.get("reruns"), dict) or not isinstance(state.get("dispatches"), dict):
+        raise ValueError("state is not an object with reruns and dispatches objects")
     # Enables done before this call count toward the same per-run budget.
     used = len(report["healed"])
     performed = 0
     for item in report["failed"]:
-        key = "%s|%s|%s" % (report["repo"], item["workflow"], item["run_id"])
+        run_id = _run_id(item.get("run_id") if isinstance(item, dict) else None)
+        if run_id is None:
+            report["skipped"].append({"workflow": _short(item.get("workflow") if isinstance(item, dict) else "-", 120), "reason": "run has no readable id"})
+            continue
+        key = "%s|%s|%s" % (report["repo"], item["workflow"], run_id)
         if used >= MAX_HEALS_PER_RUN or key in state["reruns"]:
             continue
         try:
-            client.post("/repos/%s/actions/runs/%s/rerun" % (report["repo"], item["run_id"]))
+            client.post("/repos/%s/actions/runs/%s/rerun" % (report["repo"], urllib.parse.quote(str(run_id), safe="")))
         except NotFound as error:
             report["skipped"].append({"workflow": item["workflow"], "reason": str(error)})
             state["reruns"][key] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -359,9 +601,13 @@ def heal(client, report, state, now):
         # The dispatch endpoint takes the workflow file name, not its display
         # name: a name with a space in it is not a valid URL path.
         target = item.get("file") or item["workflow"]
+        if not isinstance(target, str) or not target or "/" in target or "\\" in target:
+            report["skipped"].append({"workflow": item.get("workflow") or "-", "reason": "workflow file is missing or not a file name"})
+            continue
         try:
             client.post(
-                "/repos/%s/actions/workflows/%s/dispatches" % (report["repo"], target),
+                "/repos/%s/actions/workflows/%s/dispatches"
+                % (report["repo"], urllib.parse.quote(target, safe="")),
                 {"ref": "main"},
             )
         except NotFound as error:
@@ -380,38 +626,85 @@ def heal(client, report, state, now):
 # --- files -----------------------------------------------------------------
 
 
-def load_json(path, default):
-    if not os.path.exists(path):
+def load_state(path, root, now=None):
+    """Load the heal state, refusing corrupt or unsafe input with one error."""
+    path = os.path.abspath(path)
+    if not _inside(root, path):
+        raise InputError(path, "resolves outside the repository")
+    default = {"reruns": {}, "dispatches": {}}
+    if not os.path.lexists(path):
         return default
-    with open(path, encoding="utf-8") as handle:
-        return json.load(handle)
+    text = _read_text(path, base=root)
+    if not text.strip():
+        raise InputError(path, "is empty")
+    try:
+        loaded = json.loads(text)
+    except ValueError:
+        raise InputError(path, "is not valid JSON")
+    if not isinstance(loaded, dict):
+        raise InputError(path, "must be a JSON object")
+    unknown = sorted(set(loaded) - set(default))
+    if unknown:
+        raise InputError(path, "has an unknown field %s" % _short(unknown[0], 60))
+    now = now or dt.datetime.now(dt.timezone.utc)
+    state = {}
+    for key in ("reruns", "dispatches"):
+        value = loaded.get(key)
+        if not isinstance(value, dict):
+            raise InputError(path, "field %s must be an object" % key)
+        clean = {}
+        for entry_key, stamp in value.items():
+            if not isinstance(entry_key, str) or not entry_key.strip() or len(entry_key) > 500:
+                raise InputError(path, "has an unreadable state key in %s" % key)
+            parsed = _parse_time(stamp, now)
+            if parsed is None:
+                raise InputError(path, "has an unreadable or future timestamp for %s" % _short(entry_key, 60))
+            clean[entry_key] = stamp.strip()
+        state[key] = clean
+    return state
+
+
+def save_state(path, state, root):
+    path = os.path.abspath(path)
+    if not _inside(root, path):
+        raise InputError(path, "resolves outside the repository")
+    text = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    _write_text(path, text, base=root)
 
 
 def trim_state(state):
+    if not isinstance(state, dict):
+        return {"reruns": {}, "dispatches": {}}
     for key in ("reruns", "dispatches"):
-        items = sorted(state[key].items(), key=lambda pair: pair[1])
+        value = state.get(key)
+        if not isinstance(value, dict):
+            state[key] = {}
+            continue
+        items = sorted(value.items(), key=lambda pair: str(pair[1]))
         state[key] = dict(items[-MAX_STATE_ENTRIES:])
     return state
 
 
-def write_status(path, payload):
-    """Write this repo's status file. True when the text changed."""
+def write_status(path, payload, root=None):
+    """Write this repo's status file atomically. True when the text changed."""
+    path = os.path.abspath(path)
+    if root is not None and not _inside(root, path):
+        raise InputError(path, "resolves outside the repository")
     text = json.dumps(payload, indent=2, sort_keys=False) + "\n"
     old = None
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as handle:
-            old = handle.read()
+    if os.path.lexists(path):
+        old = _read_text(path, base=root)
+        if not old.strip():
+            raise InputError(path, "existing status file is empty")
         try:
             previous = json.loads(old)
         except ValueError:
-            previous = {}
+            raise InputError(path, "existing status file is not valid JSON")
+        if not isinstance(previous, dict):
+            raise InputError(path, "existing status file must be a JSON object")
         if previous.get("repos") == payload["repos"] and previous.get("maintenance") == payload["maintenance"]:
             text = old
-    folder = os.path.dirname(path)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    _write_text(path, text, base=root)
     return text != (old or "")
 
 
@@ -437,10 +730,27 @@ def keepalive_text(old, today):
 def run(args, now=None, client=None):
     """One self-check run for one repository."""
     now = now or dt.datetime.now(dt.timezone.utc)
+    if not isinstance(args.repo, str) or not REPO_RE.fullmatch(args.repo) or args.repo in ("..", "."):
+        raise InputError(args.repo, "repo must look like owner/name")
+    root = os.path.abspath(args.root)
+    if not os.path.isdir(root):
+        raise InputError(args.root, "is not a directory")
     start, end = local_day_range(now, args.window, args.tz)
     inside = in_window(now, args.window, args.tz)
-    workflows = scheduled_workflows(args.root, now)
-    state = trim_state(load_json(args.state, {"reruns": {}, "dispatches": {}}))
+    workflow_errors = []
+    workflows = scheduled_workflows(root, now, workflow_errors)
+    if workflow_errors:
+        for rel, reason in workflow_errors:
+            print("Error: %s: %s" % (os.path.join(args.root, rel), reason), file=sys.stderr)
+        return 1
+    if not workflows:
+        print("Error: %s: no scheduled workflows found" % os.path.join(args.root, ".github", "workflows"), file=sys.stderr)
+        return 1
+    state = trim_state(load_state(args.state, root, now))
+    if getattr(args, "summary", ""):
+        summary_abs = os.path.abspath(args.summary)
+        if not _inside(root, summary_abs):
+            raise InputError(args.summary, "resolves outside the repository")
     report = {
         "repo": args.repo,
         "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -458,7 +768,12 @@ def run(args, now=None, client=None):
     if not inside and workflows:
         try:
             listing = client.get("/repos/%s/actions/runs?branch=main&per_page=30" % args.repo) or {}
-            report = assess(args.repo, workflows, listing.get("workflow_runs", []), now)
+            if not isinstance(listing, dict):
+                raise InputError("GitHub runs response", "must be a JSON object")
+            runs = listing.get("workflow_runs")
+            if not isinstance(runs, list):
+                raise InputError("GitHub runs response", "field workflow_runs must be a list")
+            report = assess(args.repo, workflows, runs, now)
             report.update({
                 "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "window_local": args.window,
@@ -488,10 +803,8 @@ def run(args, now=None, client=None):
         "window_utc": report["window_utc"],
         "repos": [report],
     }
-    write_status(args.status, payload)
-    with open(args.state, "w", encoding="utf-8") as handle:
-        json.dump(state, handle, indent=2, sort_keys=True)
-        handle.write("\n")
+    write_status(args.status, payload, root)
+    save_state(args.state, state, root)
     lines = [
         "## Self-check %s" % args.repo,
         "",
@@ -507,25 +820,30 @@ def run(args, now=None, client=None):
         lines.append("- skipped: %s (%s)" % (item["workflow"], item["reason"]))
     text = "\n".join(lines) + "\n"
     print(text)
-    if args.summary:
-        with open(args.summary, "a", encoding="utf-8") as handle:
-            handle.write(text)
+    if getattr(args, "summary", ""):
+        summary_path = os.path.abspath(args.summary)
+        old_summary = _read_text(summary_path, base=root) if os.path.lexists(summary_path) else ""
+        _write_text(summary_path, old_summary + text, base=root)
     return EXIT_API_LIMIT if limit else 0
 
 
 def keepalive(args, now=None):
     now = now or dt.datetime.now(dt.timezone.utc)
     today = now.strftime("%Y-%m-%d")
+    base = os.getcwd()
+    path = os.path.abspath(args.path)
+    if not _inside(base, path):
+        raise InputError(args.path, "resolves outside the repository")
     old = ""
-    if os.path.exists(args.path):
-        with open(args.path, encoding="utf-8") as handle:
-            old = handle.read()
+    if os.path.lexists(path):
+        old = _read_text(path, base=base)
+        if not old.strip():
+            raise InputError(path, "is empty")
     text = keepalive_text(old, today)
     if text is None:
         print("%s: already kept alive today" % args.path)
         return 0
-    with open(args.path, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    _write_text(path, text, base=base)
     print("%s: keepalive line for %s" % (args.path, today))
     return 0
 
@@ -729,44 +1047,82 @@ def workflow_text(cron, keepalive_cron):
     )
 
 
+def _load_render_json(path, label):
+    try:
+        text = _read_text(path)
+    except InputError as error:
+        raise SystemExit("Error: %s: %s" % (path, error.reason))
+    if not text.strip():
+        raise SystemExit("Error: %s: is empty" % path)
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise SystemExit("Error: %s: is not valid JSON" % path)
+    if not isinstance(data, dict):
+        raise SystemExit("Error: %s: %s must be a JSON object" % (path, label))
+    return data
+
+
 def render(args, now=None):
     """Write the self-check workflow and script into one checkout per repo."""
     now = now or dt.datetime.now(dt.timezone.utc)
-    with open(args.contract, encoding="utf-8") as handle:
-        contract = json.load(handle)
-    with open(args.table, encoding="utf-8") as handle:
-        table = json.load(handle)
-    known = set(contract.get("repos") or {})
+    contract = _load_render_json(args.contract, "contract")
+    table = _load_render_json(args.table, "table")
+    repos = contract.get("repos")
+    if not isinstance(repos, dict) or not repos:
+        raise SystemExit("Error: %s: field repos must be a non-empty object" % args.contract)
+    known = {name for name in repos if isinstance(name, str) and REPO_RE.fullmatch(name)}
+    entries = table.get("repos")
+    if not isinstance(entries, list) or not entries:
+        raise SystemExit("Error: %s: field repos must be a non-empty list" % args.table)
+    out_root = os.path.abspath(args.out)
     written = []
-    for entry in table.get("repos", []):
-        repo = entry["repo"]
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise SystemExit("Error: %s: has a repo entry that is not an object" % args.table)
+        repo = entry.get("repo")
+        if not isinstance(repo, str) or not REPO_RE.fullmatch(repo) or repo in ("..", "."):
+            raise SystemExit("Error: %s: repo must look like owner/name" % args.table)
         if repo not in known:
             raise SystemExit("%s is in the table but not in the contract" % repo)
-        plan = entry.get("self_check") or {}
+        plan = entry.get("self_check")
+        if not isinstance(plan, dict):
+            raise SystemExit("Error: %s: %s has no self_check object" % (args.table, repo))
         cron = plan.get("cron")
         keepalive_cron = plan.get("keepalive_cron")
-        if not cron or not keepalive_cron:
+        if not isinstance(cron, str) or not isinstance(keepalive_cron, str) or not cron.strip() or not keepalive_cron.strip():
             raise SystemExit("%s has no self_check cron in the table" % repo)
-        target = os.path.join(args.out, repo.split("/", 1)[1])
-        os.makedirs(os.path.join(target, ".github", "workflows"), exist_ok=True)
-        os.makedirs(os.path.join(target, ".github", "self-check"), exist_ok=True)
-        with open(os.path.join(target, ".github", "workflows", "self-check.yml"), "w", encoding="utf-8") as handle:
-            handle.write(workflow_text(cron, keepalive_cron))
-        with open(os.path.join(target, ".github", "self-check", "self_check.py"), "w", encoding="utf-8") as handle:
-            handle.write(open(os.path.abspath(__file__), encoding="utf-8").read())
+        if period_minutes(cron, now) <= 0 or period_minutes(keepalive_cron, now) <= 0:
+            raise SystemExit("Error: %s: self_check cron cannot be read" % repo)
+        name = repo.split("/", 1)[1]
+        if not name or name in (".", "..") or "/" in name or "\\" in name:
+            raise SystemExit("Error: %s: repo name is not a safe folder name" % repo)
+        target = os.path.join(out_root, name)
+        if not _inside(out_root, target):
+            raise SystemExit("Error: %s: output folder resolves outside --out" % repo)
+        _write_text(
+            os.path.join(target, ".github", "workflows", "self-check.yml"),
+            workflow_text(cron, keepalive_cron),
+            base=out_root,
+        )
+        own = _read_text(os.path.abspath(__file__))
+        _write_text(os.path.join(target, ".github", "self-check", "self_check.py"), own, base=out_root)
         heal_source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "heal_missed_schedules.py")
         if not os.path.isfile(heal_source):
-            raise SystemExit("heal_missed_schedules.py is missing next to self_check.py")
-        with open(os.path.join(target, ".github", "self-check", "heal_missed_schedules.py"), "w", encoding="utf-8") as handle:
-            handle.write(open(heal_source, encoding="utf-8").read())
+            raise SystemExit("Error: heal_missed_schedules.py is missing next to self_check.py")
+        _write_text(
+            os.path.join(target, ".github", "self-check", "heal_missed_schedules.py"),
+            _read_text(heal_source),
+            base=out_root,
+        )
         written.append(repo)
     print("Wrote the self-check for %d repos: %s" % (len(written), ", ".join(written)))
     return 0
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Keep one repository's own schedules alive.")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser = PlainArgumentParser(description="Keep one repository's own schedules alive.")
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=PlainArgumentParser)
 
     run_parser = sub.add_parser("run")
     run_parser.add_argument("--repo", required=True)
@@ -785,16 +1141,30 @@ def main(argv=None):
     render_parser.add_argument("--table", required=True)
     render_parser.add_argument("--out", required=True)
 
-    args = parser.parse_args(argv)
-    if args.command == "keepalive":
-        return keepalive(args)
-    if args.command == "render":
-        return render(args)
-    token = os.environ.get("GH_TOKEN", "").strip()
-    if not token:
-        print("::error::GH_TOKEN is not set. The self-check needs this repository's own token.", file=sys.stderr)
+    try:
+        args = parser.parse_args(argv)
+    except ValueError as error:
+        print("Error: %s" % _short(error, 240), file=sys.stderr)
         return 1
-    return run(args, client=Client(token))
+    try:
+        if args.command == "keepalive":
+            return keepalive(args)
+        if args.command == "render":
+            return render(args)
+        if args.summary and not _inside(os.path.abspath(args.root), os.path.abspath(args.summary)):
+            if args.summary == os.environ.get("GITHUB_STEP_SUMMARY", ""):
+                args.summary = ""
+            else:
+                print("Error: %s: resolves outside the repository" % args.summary, file=sys.stderr)
+                return 1
+        token = os.environ.get("GH_TOKEN", "").strip()
+        if not token:
+            print("Error: GH_TOKEN is not set. The self-check needs this repository's own token.", file=sys.stderr)
+            return 1
+        return run(args, client=Client(token))
+    except (InputError, ValueError) as error:
+        print("Error: %s" % _short(error, 500), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
