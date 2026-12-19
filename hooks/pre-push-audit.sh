@@ -261,7 +261,7 @@ check_conflicts() {
 
   unmerged="$(git ls-files -u 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ')"
   # An end-of-line marker and a bare ======= separator count as conflicts too.
-  markers="$(git grep -n -I -E '^(<<<<<<<|>>>>>>>|\|\|\|\|\|\|\|)( |$)|^=======$' -- . 2>/dev/null | head -10 || true)"
+  markers="$(git grep -n -I -E '^(<<<<<<<|>>>>>>>|\|\|\|\|\|\|\|)( |$)|^=======[[:space:]]*$' -- . 2>/dev/null | head -10 || true)"
 
   if [ -n "$in_progress" ] || [ -n "$unmerged" ] || [ -n "$markers" ]; then
     record FAIL "merge conflicts" "pending conflicts detected"
