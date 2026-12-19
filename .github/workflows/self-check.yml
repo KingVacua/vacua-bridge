@@ -1,15 +1,50 @@
-# Purpose: Sync self-check keeper copies from canonical main, then restore this workflow.
+# Purpose: Keep this repository's own scheduled workflows alive with its own token.
 # State: live
-name: self-check-sync
+# Keeps this repository's own scheduled workflows alive, with this repository's
+# own token. No secret and no other repository is involved.
+#
+# Every 15 minutes it dispatches its own scheduled workflows that missed two
+# periods, re-runs one that failed and switches one back on that GitHub
+# disabled. It never acts inside the maintenance window (02:00-03:00
+# America/Chicago); in that hour it writes the status file and stops.
+#
+# On day 1 at 04:07 UTC it adds one line to `.github/keepalive.md`, so
+# GitHub does not switch the schedule off after 60 days without activity.
+name: self-check
+
 on:
+  schedule:
+    - cron: '9,24,39,54 * * * *'
+    - cron: '7 4 1 * *'
   workflow_dispatch:
+
 permissions: {}
+
+concurrency:
+  group: self-check-${{ github.event.schedule || 'manual' }}
+  cancel-in-progress: false
+
+env:
+  MAINTENANCE_WINDOW: '02:00-03:00'
+  MAINTENANCE_TZ: 'America/Chicago'
+  SELF_CHECK_STATUS: status/health.json
+  SELF_CHECK_STATE: status/heal.json
+  GIT_AUTHOR_NAME: self-check
+  GIT_AUTHOR_EMAIL: self-check@invalid
+  GIT_COMMITTER_NAME: self-check
+  GIT_COMMITTER_EMAIL: self-check@invalid
+
 jobs:
-  sync:
+  check:
+    name: Self-check and heal
     permissions:
-      contents: write
+      actions: write    # re-run, enable and dispatch this repository's own workflows
+      contents: write   # commit status/health.json
+    if: github.event.schedule == '9,24,39,54 * * * *' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Both jobs push to main. This group is shared with the uptime heartbeat
+    # (the other writer to main), so only one writer pushes at a time.
     concurrency:
       group: status-writers-main
       cancel-in-progress: false
@@ -17,21 +52,135 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: Sync copies and push
+
+      - name: Dispatch scheduled workflows that missed their ticks
+        if: github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          git config user.name freebuff
-          git config user.email freebuff@invalid
-          curl -fsSL https://raw.githubusercontent.com/KingVacua/pre-push-audit/main/scripts/self_check.py -o .github/self-check/self_check.py
-          curl -fsSL https://raw.githubusercontent.com/KingVacua/pre-push-audit/main/scripts/heal_missed_schedules.py -o .github/self-check/heal_missed_schedules.py
-          git fetch --depth=1 origin main
-          git checkout FETCH_HEAD -- .github/workflows/self-check.yml
-          git add -A
-          git commit -m 'Sync self-check keeper scripts with canonical copies'
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          for attempt in 1 2 3; do
-            git push origin HEAD:"${GITHUB_REF_NAME}" && break
-            git pull --rebase origin "${GITHUB_REF_NAME}"
-          done
+          python3 .github/self-check/heal_missed_schedules.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --root . \
+            --state "$SELF_CHECK_STATE" \
+            --event "$GITHUB_EVENT_NAME" \
+            --self-workflow "$GITHUB_WORKFLOW_REF" \
+            --self-name "$GITHUB_WORKFLOW"
+
+      - name: Re-run, enable or dispatch this repository's own workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          status=0
+          python3 .github/self-check/self_check.py run \
+            --repo "${{ github.repository }}" \
+            --root . \
+            --status "$SELF_CHECK_STATUS" \
+            --state "$SELF_CHECK_STATE" \
+            --window "$MAINTENANCE_WINDOW" \
+            --tz "$MAINTENANCE_TZ" || status=$?
+          # Only exit 3 means the API limit. Exit 2 is a Python error or a bad
+          # argument, so it must stop the job.
+          if [ "$status" -eq 3 ]; then
+            echo "::warning title=API limit::The token reached its API limit. The run stopped cleanly after writing the status file."
+            exit 0
+          fi
+          exit "$status"
+
+      - name: Commit the status file when it changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          git add -A -- status
+          if git diff --cached --quiet; then
+            echo "No change to $SELF_CHECK_STATUS."
+            exit 0
+          fi
+          git commit -q -m "self-check: refresh health status"
+          # The token reaches git through a local config file, never argv.
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          # The other job may have pushed first; take its commit before pushing.
+          git pull --rebase --quiet origin main
+          if git push --quiet origin HEAD:main; then
+            echo "Status pushed."
+          else
+            # Main moved while this job ran. Re-sync with main, keep this run's
+            # status files, and try once more.
+            echo "Push rejected; re-syncing with origin/main and retrying once."
+            cp -a status "$RUNNER_TEMP/status"
+            git fetch --quiet origin main
+            git reset --hard --quiet origin/main
+            cp -a "$RUNNER_TEMP/status/." status/
+            git add -A -- status
+            if git diff --cached --quiet; then
+              echo "The status on main is already current."
+            else
+              git commit -q -m "self-check: refresh health status"
+              if ! git push --quiet origin HEAD:main; then
+                echo "::error title=Status not written::The self-check status could not be pushed to main after one retry."
+                git config --local --unset http.https://github.com/.extraheader
+                exit 1
+              fi
+              echo "Status pushed on the second try."
+            fi
+          fi
+          git config --local --unset http.https://github.com/.extraheader
+
+  keepalive:
+    name: Monthly keepalive
+    permissions:
+      contents: write   # commit .github/keepalive.md
+    if: github.event.schedule == '7 4 1 * *' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: status-writers-main
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add one line to the keepalive file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          python3 .github/self-check/self_check.py keepalive --path .github/keepalive.md
+          if git diff --quiet -- .github/keepalive.md; then
+            echo "The keepalive file already has this month's line."
+            exit 0
+          fi
+          git add -- .github/keepalive.md
+          git commit -q -m "keepalive: monthly touch"
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          # The other job may have pushed first; take its commit before pushing.
+          git pull --rebase --quiet origin main
+          if git push --quiet origin HEAD:main; then
+            echo "Keepalive pushed."
+          else
+            # Main moved while this job ran. Re-sync with origin/main, keep this run's
+            # line, and try once more.
+            echo "Push rejected; re-syncing with origin/main and retrying once."
+            cp .github/keepalive.md "$RUNNER_TEMP/keepalive.md"
+            git fetch --quiet origin main
+            git reset --hard --quiet origin/main
+            cp "$RUNNER_TEMP/keepalive.md" .github/keepalive.md
+            git add -- .github/keepalive.md
+            if git diff --cached --quiet; then
+              echo "The keepalive file on main is already current."
+            else
+              git commit -q -m "keepalive: monthly touch"
+              if ! git push --quiet origin HEAD:main; then
+                echo "::error title=Keepalive not written::The keepalive line could not be pushed to main after one retry."
+                git config --local --unset http.https://github.com/.extraheader
+                exit 1
+              fi
+              echo "Keepalive pushed on the second try."
+            fi
+          fi
+          git config --local --unset http.https://github.com/.extraheader
