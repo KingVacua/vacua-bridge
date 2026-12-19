@@ -35,6 +35,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -84,8 +86,17 @@ class PlainArgumentParser(argparse.ArgumentParser):
         raise ValueError(_short(message, 240))
 
 
+def _redact(value):
+    text = str("" if value is None else value)
+    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+        secret = os.environ.get(key, "")
+        if secret and len(secret) >= 4:
+            text = text.replace(secret, "[redacted]")
+    return re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,})\b", "[redacted]", text)
+
+
 def _short(value, limit=160):
-    text = " ".join(str("" if value is None else value).split())
+    text = " ".join(_redact(value).split())
     if len(text) > limit:
         text = text[: max(0, limit - 3)].rstrip() + "..."
     return text
@@ -96,6 +107,34 @@ def _inside(root, path):
         return os.path.commonpath([os.path.realpath(root), os.path.realpath(path)]) == os.path.realpath(root)
     except ValueError:
         return False
+
+
+def acquire_state_lock(path):
+    """Take a non-blocking lock shared by both self-check scripts."""
+    key = hashlib.sha256(os.path.realpath(os.path.abspath(path)).encode("utf-8")).hexdigest()[:32]
+    lock_path = os.path.join(tempfile.gettempdir(), "kingvacua-scheduler-%s.lock" % key)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as error:
+        raise InputError(path, "cannot open state lock (%s)" % (error.strerror or error)) from error
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError as error:
+        os.close(fd)
+        raise InputError(path, "cannot lock state (%s)" % (error.strerror or error)) from error
+    return fd
+
+
+def release_state_lock(fd):
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _read_text(path, base=None):
@@ -124,17 +163,22 @@ def _write_text(path, text, base=None):
     if base is not None and not _inside(base, path):
         raise InputError(path, "resolves outside the repository")
     folder = os.path.dirname(os.path.abspath(path))
-    os.makedirs(folder, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(prefix=".tmp-", dir=folder)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(prefix=".tmp-", dir=folder)
+    except OSError as error:
+        raise InputError(path, "cannot be written (%s)" % (error.strerror or error)) from error
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
         os.replace(temp_path, path)
-    except Exception:
+    except Exception as error:
         try:
             os.unlink(temp_path)
         except OSError:
             pass
+        if isinstance(error, OSError):
+            raise InputError(path, "cannot be written (%s)" % (error.strerror or error)) from error
         raise
 
 
@@ -177,20 +221,41 @@ def parse_window(text):
 
 
 def local_day_range(now, window, tz):
-    """The UTC start and end of the local window on the local day of `now`."""
+    """The UTC start and end of the local window on the local day of `now`.
+
+    A repeated local hour (DST fall back) is covered from its first start to its
+    last end. A nonexistent local time (DST spring forward) gives an empty
+    window, so no action happens in an hour that did not exist.
+    """
     try:
         zone = ZoneInfo(tz)
     except (ZoneInfoNotFoundError, ValueError) as error:
         raise ValueError("unknown time zone %r" % tz) from error
     local = now.astimezone(zone)
     start_minute, end_minute = parse_window(window)
-    midnight = dt.datetime.combine(local.date(), dt.time(0, 0), tzinfo=zone)
-    start = midnight + dt.timedelta(minutes=start_minute)
+    midnight = dt.datetime.combine(local.date(), dt.time(0, 0))
+    start_naive = midnight + dt.timedelta(minutes=start_minute)
     if end_minute > start_minute:
-        end = midnight + dt.timedelta(minutes=end_minute)
+        end_naive = midnight + dt.timedelta(minutes=end_minute)
     else:
-        end = midnight + dt.timedelta(minutes=end_minute + 24 * 60)
-    return start.astimezone(dt.timezone.utc), end.astimezone(dt.timezone.utc)
+        end_naive = midnight + dt.timedelta(minutes=end_minute + 24 * 60)
+
+    def candidates(naive):
+        found = []
+        for fold in (0, 1):
+            utc = naive.replace(tzinfo=zone, fold=fold).astimezone(dt.timezone.utc)
+            if utc.astimezone(zone).replace(tzinfo=None) == naive and utc not in found:
+                found.append(utc)
+        return found
+
+    starts = candidates(start_naive)
+    ends = candidates(end_naive)
+    if not starts or not ends:
+        point = starts[0] if starts else (ends[0] if ends else None)
+        if point is None:
+            point = start_naive.replace(tzinfo=zone, fold=0).astimezone(dt.timezone.utc)
+        return point, point
+    return min(starts), max(ends)
 
 
 def window_label(start, end):
@@ -288,6 +353,64 @@ def crons_of(text):
     return [cron.strip() for cron in CRON_LINE.findall(text)]
 
 
+def schedule_problem(text):
+    """Reject unsupported time zone or unknown fields in the schedule block."""
+    if re.search(r"^\s*(?:export\s+)?CRON_TZ\s*[:=]", text, re.MULTILINE):
+        return "has a time zone field; scheduled cron is UTC only"
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not re.match(r"^\s*schedule:\s*(?:#.*)?$", line):
+            continue
+        base_indent = len(line) - len(line.lstrip(" "))
+        for item in lines[index + 1:]:
+            stripped = item.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(item) - len(item.lstrip(" "))
+            if indent < base_indent or (indent == base_indent and not stripped.startswith("- ")):
+                break
+            if stripped.startswith("- cron:") or stripped.startswith("cron:"):
+                continue
+            if re.search(r"\b(?:CRON_TZ|timezone|tz)\b", stripped, re.IGNORECASE):
+                return "has a time zone field; scheduled cron is UTC only"
+            return "has an unknown schedule field %s" % _short(stripped, 60)
+    return ""
+
+
+def script_problem(text, root):
+    """Refuse a scheduled workflow that names a missing or non-executable script."""
+    checks = (
+        (r"\bnode\s+(jobs/[A-Za-z0-9_./-]+)", False),
+        (r"\bpython3?\s+(\.github/[A-Za-z0-9_./-]+)", False),
+        (r"\b(?:bash|sh)\s+(hooks/[A-Za-z0-9_./-]+)", False),
+        (r"(?m)^\s*(?:-\s*)?run:\s*(\.[A-Za-z0-9_./-]+)", True),
+    )
+    for pattern, must_execute in checks:
+        for match in re.finditer(pattern, text):
+            rel = match.group(1)
+            path = os.path.abspath(os.path.join(root, rel))
+            if not _inside(root, path):
+                return "names a script outside the repository: %s" % _short(rel, 120)
+            if not os.path.isfile(path):
+                return "names a script that does not exist: %s" % _short(rel, 120)
+            if must_execute and not os.access(path, os.X_OK):
+                return "names a script that is not executable: %s" % _short(rel, 120)
+    return ""
+
+
+def cron_problem(cron, now):
+    fields = cron.split()
+    if len(fields) != 5:
+        return "cron must have 5 fields, got %d" % len(fields)
+    try:
+        times = occurrences(cron, now - dt.timedelta(days=70), days=140)
+    except (TypeError, ValueError, OverflowError) as error:
+        return _short(error, 120)
+    if len(times) < 2:
+        return "cron has fewer than two firing times"
+    return ""
+
+
 def _note_error(errors, rel, reason):
     if errors is not None:
         errors.append((rel, reason))
@@ -336,6 +459,12 @@ def scheduled_workflows(root, now, errors=None):
             continue
         if "schedule:" not in text:
             continue
+        problem = schedule_problem(text)
+        if not problem:
+            problem = script_problem(text, root)
+        if problem:
+            _note_error(errors, rel, problem)
+            continue
         crons = crons_of(text)
         if not crons:
             _note_error(errors, rel, "has a schedule trigger with no cron line")
@@ -346,6 +475,15 @@ def scheduled_workflows(root, now, errors=None):
                 unique.append(cron)
         if len(unique) != len(crons):
             _note_error(errors, rel, "has a duplicate cron line")
+            continue
+        bad_cron = ""
+        for cron in unique:
+            bad_cron = cron_problem(cron, now)
+            if bad_cron:
+                break
+        if bad_cron:
+            _note_error(errors, rel, "has a cron line that cannot be read (%s)" % bad_cron)
+            continue
         periods = [period_minutes(cron, now) for cron in unique]
         if not periods or any(period <= 0 for period in periods):
             _note_error(errors, rel, "has a cron line that cannot be read")
@@ -560,7 +698,7 @@ def enable_disabled(client, repo, workflows, state, now, skipped=None, limit=MAX
             client.put("/repos/%s/actions/workflows/%s/enable" % (repo, urllib.parse.quote(str(item_id), safe="")))
         except NotFound as error:
             if skipped is not None:
-                skipped.append({"workflow": workflow["name"], "reason": str(error)})
+                skipped.append({"workflow": workflow["name"], "reason": _short(error, 300)})
             state["dispatches"][key] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
             continue
         state["dispatches"][key] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -587,7 +725,7 @@ def heal(client, report, state, now):
         try:
             client.post("/repos/%s/actions/runs/%s/rerun" % (report["repo"], urllib.parse.quote(str(run_id), safe="")))
         except NotFound as error:
-            report["skipped"].append({"workflow": item["workflow"], "reason": str(error)})
+            report["skipped"].append({"workflow": _short(item["workflow"], 120), "reason": _short(error, 300)})
             state["reruns"][key] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
             continue
         state["reruns"][key] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -613,7 +751,7 @@ def heal(client, report, state, now):
         except NotFound as error:
             # A workflow without `workflow_dispatch` cannot be dispatched. Say so.
             # Only a 404 is a skip. Other errors and a rate limit must stop the run.
-            report["skipped"].append({"workflow": item["workflow"], "reason": str(error)})
+            report["skipped"].append({"workflow": _short(item["workflow"], 120), "reason": _short(error, 300)})
             state["dispatches"][key] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
             continue
         state["dispatches"][key] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -728,13 +866,27 @@ def keepalive_text(old, today):
 
 
 def run(args, now=None, client=None):
-    """One self-check run for one repository."""
+    """One self-check run for one repository, serialized by a state lock."""
     now = now or dt.datetime.now(dt.timezone.utc)
     if not isinstance(args.repo, str) or not REPO_RE.fullmatch(args.repo) or args.repo in ("..", "."):
         raise InputError(args.repo, "repo must look like owner/name")
     root = os.path.abspath(args.root)
     if not os.path.isdir(root):
         raise InputError(args.root, "is not a directory")
+    lock = acquire_state_lock(args.state)
+    if lock is None:
+        print("self-check: skipped: another run holds the state lock.")
+        return 0
+    try:
+        return _run_locked(args, now, client)
+    finally:
+        release_state_lock(lock)
+
+
+def _run_locked(args, now=None, client=None):
+    """One self-check run for one repository."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    root = os.path.abspath(args.root)
     start, end = local_day_range(now, args.window, args.tz)
     inside = in_window(now, args.window, args.tz)
     workflow_errors = []
@@ -815,9 +967,9 @@ def run(args, now=None, client=None):
         % (len(report["failed"]), len(report["late"]), len(report["healed"])),
     ]
     for item in report["healed"]:
-        lines.append("- healed: %s (%s)" % (item["workflow"], item["action"]))
+        lines.append("- healed: %s (%s)" % (_short(item["workflow"], 120), _short(item["action"], 60)))
     for item in report["skipped"]:
-        lines.append("- skipped: %s (%s)" % (item["workflow"], item["reason"]))
+        lines.append("- skipped: %s (%s)" % (_short(item["workflow"], 120), _short(item["reason"], 300)))
     text = "\n".join(lines) + "\n"
     print(text)
     if getattr(args, "summary", ""):
