@@ -1,0 +1,30 @@
+name: temp sync p10
+on:
+  push:
+    paths:
+      - '.github/workflows/temp-sync-p10.yml'
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Sync hook
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('hooks/pre-push-audit.sh')
+          s = p.read_text()
+          old = '^=======$'
+          new = '^=======[[:space:]]*$'
+          if old in s:
+              p.write_text(s.replace(old, new))
+          elif new not in s:
+              raise SystemExit('old separator regex not found')
+          PY
+          git add hooks/pre-push-audit.sh
+          git diff --cached --quiet || git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Sync P10 conflict separator rule from canonical'
+          git push origin HEAD:sync/p10-hook-separator
