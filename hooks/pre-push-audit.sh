@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # ─────────────────────────────────────────────────────────────────────────────
-#  VacuaInterval · Pre-Push Audit Gate  v1.0.0
+#  VacuaInterval · Pre-Push Audit Gate  v1.1.0
 #
 #  A Git pre-push hook that refuses to let a push through until the repository
 #  passes a six-point audit:
@@ -33,7 +33,7 @@
 
 set -uo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 # ── Configuration defaults (override via .pre-push-audit.conf) ───────────────
 BLOCK_CONFLICTS=1     # block push on unmerged paths / conflict markers
@@ -109,7 +109,11 @@ record() {  # record <PASS|WARN|FAIL|SKIP> <label> <detail>
 }
 
 # ── Command runner (captures output; shows tail only on failure) ─────────────
-AUDIT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ppaudit.XXXXXX")"
+AUDIT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ppaudit.XXXXXX" 2>/dev/null || true)"
+if [ -z "$AUDIT_TMP" ] || [ ! -d "$AUDIT_TMP" ]; then
+  echo "Error: cannot create temporary directory" >&2
+  exit 1
+fi
 trap 'rm -rf "$AUDIT_TMP"' EXIT
 STEP_STATUS=0
 STEP_OUT="$AUDIT_TMP/step.out"
@@ -544,9 +548,17 @@ check_headless_checks() {
 # ── Audit log (one JSON line per attempt) ─────────────────────────────────────
 log_attempt() {  # log_attempt <allowed|blocked>
   [ "$LOG_ENABLED" = "1" ] || return 0
+  if [ -L "$LOG_FILE" ]; then
+    echo "pre-push-audit: ignoring audit log — it is a symbolic link" >&2
+    return 0
+  fi
   local result="$1" fails="" f
   for f in ${FAILURES[@]+"${FAILURES[@]}"}; do
-    f="${f//\"/\'}"
+    f="${f//\\/\\\\}"
+    f="${f//\"/\\\"}"
+    f="${f//$'\n'/\\n}"
+    f="${f//$'\r'/\\r}"
+    f="${f//$'\t'/\\t}"
     fails+="\"$f\","
   done
   fails="${fails%,}"
@@ -590,6 +602,10 @@ main() {
 
   local refs=() manual=0 r lref lsha rref rsha
   if [ "${1:-}" = "--check" ] || [ "${1:-}" = "check" ]; then manual=1; shift; fi
+  if [ "$#" -gt 0 ]; then
+    echo "Error: usage: hooks/pre-push-audit.sh [--check]" >&2
+    exit 2
+  fi
 
   if [ "$manual" -eq 0 ]; then
     # Hook mode: git feeds "<local_ref> <local_sha> <remote_ref> <remote_sha>" lines
