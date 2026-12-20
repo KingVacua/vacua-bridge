@@ -75,7 +75,10 @@ REQUIRED_TESTS = (
     "test_skips_job_inside_gap",
     "test_refuses_second_dispatch_inside_hour",
     "test_refuses_repo_it_does_not_own",
+    "test_skips_workflow_whose_newest_run_is_queued",
+    "test_skips_workflow_whose_newest_run_is_in_progress",
 )
+ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
 CRON_LINE = re.compile(r"^\s*-\s*cron:\s*['\"]?([^'\"#\n]+?)['\"]?\s*(?:#.*)?$", re.MULTILINE)
 NAME_LINE = re.compile(r"^name:\s*(.+?)\s*$", re.MULTILINE)
 SCHEDULE_LINE = re.compile(r"^\s*schedule:\s*(?:#.*)?$", re.MULTILINE)
@@ -729,7 +732,7 @@ def update_summary_issue(client, repo, healed, now, checked=0, skipped=0):
     return "created", number
 
 
-def _newest_run(payload, now):
+def _newest_run_info(payload, now):
     if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
         raise ApiError("response has no workflow_runs list")
     newest = None
@@ -737,8 +740,7 @@ def _newest_run(payload, now):
         if not isinstance(run, dict):
             continue
         status = run.get("status")
-        if status is not None and str(status).strip() not in ("", "completed"):
-            continue
+        status_text = str(status).strip().lower() if status is not None else ""
         moment = None
         for field in ("created_at", "run_started_at", "updated_at"):
             value = run.get(field)
@@ -746,9 +748,16 @@ def _newest_run(payload, now):
                 moment = _parse_time(value, now)
                 if moment is not None:
                     break
-        if moment is not None and (newest is None or moment > newest):
-            newest = moment
+        if moment is not None and (newest is None or moment > newest[0]):
+            newest = (moment, status_text)
     return newest
+
+
+def _newest_run(payload, now):
+    info = _newest_run_info(payload, now)
+    if info is not None and info[1] in ("", "completed"):
+        return info[0]
+    return None
 
 
 def _run_own(args, now, client):
@@ -827,7 +836,7 @@ def _run_own(args, now, client):
         encoded = urllib.parse.quote(filename, safe="")
         runs_path = (
             "/repos/%s/actions/workflows/%s/runs"
-            "?branch=main&status=completed&per_page=1" % (repo, encoded)
+            "?branch=main&per_page=10" % (repo, encoded)
         )
         try:
             payload = client.get(runs_path)
@@ -842,7 +851,7 @@ def _run_own(args, now, client):
             skipped += 1
             continue
         try:
-            newest = _newest_run(payload, now)
+            info = _newest_run_info(payload, now)
         except ApiError as error:
             print(
                 "heal: skip %s: cannot read runs (%s)."
@@ -850,8 +859,24 @@ def _run_own(args, now, client):
             )
             skipped += 1
             continue
-        if newest is None:
+        if info is None:
             print("heal: skip %s: no completed run on main yet." % filename)
+            skipped += 1
+            continue
+        newest, run_status = info
+        if run_status in ACTIVE_RUN_STATUSES:
+            label = "queued or in progress" if run_status in ("queued", "in_progress") else run_status
+            print(
+                "heal: skip %s: newest run is %s (%s)."
+                % (filename, label, run_status)
+            )
+            skipped += 1
+            continue
+        if run_status not in ("", "completed"):
+            print(
+                "heal: skip %s: newest run is %s, not completed."
+                % (filename, run_status)
+            )
             skipped += 1
             continue
         age = max(0.0, (now - newest).total_seconds() / 60.0)
@@ -997,7 +1022,7 @@ def _run_locked(args, now, client, repo, root):
             continue
         encoded = urllib.parse.quote(workflow["file"], safe="")
         runs_path = (
-            "/repos/%s/actions/workflows/%s/runs?branch=main&status=completed&per_page=1"
+            "/repos/%s/actions/workflows/%s/runs?branch=main&per_page=10"
             % (repo, encoded)
         )
         try:
@@ -1018,6 +1043,24 @@ def _run_locked(args, now, client, repo, root):
             print("Error: %s: runs response for %s is not a list" % (workflow["path"], workflow["name"]), file=sys.stderr)
             continue
         runs = payload["workflow_runs"]
+        active = None
+        for item in runs:
+            if not isinstance(item, dict):
+                continue
+            raw_status = item.get("status")
+            if raw_status is None:
+                continue
+            status_text = str(raw_status).strip().lower()
+            if status_text in ACTIVE_RUN_STATUSES:
+                active = status_text
+                break
+        if active is not None:
+            label = "queued or in progress" if active in ("queued", "in_progress") else active
+            print(
+                "heal: %s newest run is %s (%s); skipped."
+                % (workflow["name"], label, active)
+            )
+            continue
         completed = []
         seen_ids = set()
         for item in runs:
@@ -1223,10 +1266,23 @@ def check_findings(root, repo_name=""):
                 (r"inside expected gap", "own-repo healer must skip a job still inside its expected cron gap (K-81).", "inside expected gap"),
                 (r"this is the healer workflow", "own-repo healer must skip itself and never dispatch the healer workflow (K-81).", "this is the healer workflow"),
                 (r"GITHUB_REPOSITORY", "own-repo healer must refuse a repository other than the one it runs in (K-81).", "GITHUB_REPOSITORY"),
+                (r"(?m)^ACTIVE_RUN_STATUSES\s*=\s*\([^)]*['\"]queued['\"][^)]*['\"]in_progress['\"]", "own-repo healer must treat queued and in_progress runs as active so it skips a workflow whose newest run is queued or in progress (K-83).", "ACTIVE_RUN_STATUSES"),
+                (r"newest run is queued or in progress", "own-repo healer must say when it skips a workflow whose newest run is queued or in progress (K-83).", "newest run is queued or in progress"),
             )
             for pattern, message, needle in checks:
                 if not re.search(pattern, script_text, re.M):
                     findings.append((label(SCRIPT_REL), _line_of(script_text, needle), RULE, message))
+            old_query = "status=completed&" + "per_page=1"
+            if old_query in script_text:
+                findings.append(
+                    (
+                        label(SCRIPT_REL),
+                        _line_of(script_text, old_query),
+                        RULE,
+                        "healer run query must not filter to completed runs; read recent runs "
+                        "including queued and in_progress so a pending run is skipped (K-83).",
+                    )
+                )
     if os.path.isfile(workflow_path):
         workflow_value = _checker_text(workflow_path)
         if workflow_value is None:

@@ -1136,7 +1136,7 @@ jobs:
     name: Monthly keepalive
     permissions:
       contents: write   # commit .github/keepalive.md
-    if: github.event.schedule == '{keepalive_cron}' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '{keepalive_cron}'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
