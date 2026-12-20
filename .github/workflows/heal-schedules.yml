@@ -1,0 +1,133 @@
+# Purpose: Every 30 minutes heal this repository's own missed scheduled workflows with its own token.
+# State: live
+# Runs every 30 minutes at :01 and :31 UTC, on minutes no other scheduled
+# workflow in the self-check repositories uses, and by hand with dry_run. Reads
+# the local schedule map, checks each scheduled workflow's newest completed
+# main run, dispatches a workflow only when it is older than its expected cron
+# gap, never dispatches this workflow or another repository, and keeps one
+# summary issue updated in place. Uses only this repository's own built-in
+# GITHUB_TOKEN; no new secret is needed. The shared canonical workflow lives at
+# .github/workflows/heal-schedules.yml in KingVacua/pre-push-audit.
+name: heal missed schedules
+
+on:
+  schedule:
+    # Every 30 minutes at :01 and :31 UTC, on minutes no other scheduled
+    # workflow in the self-check repositories uses.
+    - cron: '1,31 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Print what would happen and dispatch nothing or write no state/issue'
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+# One run at a time, in the same group as the other writers to main
+# (self-check and uptime), so commits to status/heal.json never race.
+concurrency:
+  group: status-writers-main
+  cancel-in-progress: false
+
+env:
+  HEAL_STATE: status/heal.json
+  GIT_AUTHOR_NAME: schedule-healer
+  GIT_AUTHOR_EMAIL: schedule-healer@invalid
+  GIT_COMMITTER_NAME: schedule-healer
+  GIT_COMMITTER_EMAIL: schedule-healer@invalid
+
+jobs:
+  heal:
+    name: Heal missed schedules in this repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write   # dispatch this repository's own workflows
+      contents: write  # commit status/heal.json cooldown state
+      issues: write    # create or update one summary issue in this repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Heal missed schedules (dry run)
+        if: ${{ inputs.dry_run == true }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          if [ -z "${GITHUB_TOKEN:-}" ]; then
+            echo "::error title=GITHUB_TOKEN not set::GITHUB_TOKEN is not set. The heal workflow needs this repository's own token."
+            exit 1
+          fi
+          python3 .github/self-check/heal_missed_schedules.py \
+            --own-repo \
+            --repo "$GITHUB_REPOSITORY" \
+            --root . \
+            --state "$HEAL_STATE" \
+            --self-workflow "$GITHUB_WORKFLOW_REF" \
+            --self-name "$GITHUB_WORKFLOW" \
+            --dry-run
+
+      - name: Heal missed schedules
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          if [ -z "${GITHUB_TOKEN:-}" ]; then
+            echo "::error title=GITHUB_TOKEN not set::GITHUB_TOKEN is not set. The heal workflow needs this repository's own token."
+            exit 1
+          fi
+          python3 .github/self-check/heal_missed_schedules.py \
+            --own-repo \
+            --repo "$GITHUB_REPOSITORY" \
+            --root . \
+            --state "$HEAL_STATE" \
+            --self-workflow "$GITHUB_WORKFLOW_REF" \
+            --self-name "$GITHUB_WORKFLOW"
+
+      - name: Commit the cooldown state when it changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$(dirname "$HEAL_STATE")"
+          git add -A -- status
+          if git diff --cached --quiet; then
+            echo "No change to $HEAL_STATE."
+            exit 0
+          fi
+          git commit -q -m "heal: record dispatched schedules"
+          # The token reaches git through a local config file, never argv.
+          git config --local http.https://github.com/.extraheader \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          # Another writer may have pushed first; take its commit before pushing.
+          git pull --rebase --quiet origin main
+          if git push --quiet origin HEAD:main; then
+            echo "State pushed."
+          else
+            # Main moved while this job ran. Re-sync with main, keep this run's
+            # cooldown state, and try once more.
+            echo "Push rejected; re-syncing with origin/main and retrying once."
+            cp "$HEAL_STATE" "$RUNNER_TEMP/heal.json"
+            git fetch --quiet origin main
+            git reset --hard --quiet origin/main
+            mkdir -p "$(dirname "$HEAL_STATE")"
+            cp "$RUNNER_TEMP/heal.json" "$HEAL_STATE"
+            git add -- "$HEAL_STATE"
+            if git diff --cached --quiet; then
+              echo "The state on main is already current."
+            else
+              git commit -q -m "heal: record dispatched schedules"
+              if ! git push --quiet origin HEAD:main; then
+                echo "::error title=State not written::The heal state could not be pushed to main after one retry."
+                git config --local --unset http.https://github.com/.extraheader
+                exit 1
+              fi
+              echo "State pushed on the second try."
+            fi
+          fi
+          git config --local --unset http.https://github.com/.extraheader
