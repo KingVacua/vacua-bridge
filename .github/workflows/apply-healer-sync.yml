@@ -1,0 +1,30 @@
+# Purpose: Temporary helper to copy the shared own-repo healer script.
+# State: temporary
+name: apply healer sync
+
+on:
+  push:
+    branches: [chore/sync-healer-rnext]
+
+permissions: {}
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: chore/sync-healer-rnext
+      - name: Copy canonical healer
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p .github/self-check
+          curl -fsSL https://raw.githubusercontent.com/KingVacua/pre-push-audit/feat/shared-own-repo-healer-sync/scripts/heal_missed_schedules.py -o .github/self-check/heal_missed_schedules.py
+          if git ls-files --error-unmatch .github/self-check/heal_missed_schedules.py >/dev/null 2>&1 && git diff --quiet -- .github/self-check/heal_missed_schedules.py; then echo 'already current'; exit 0; fi
+          git add .github/self-check/heal_missed_schedules.py
+          git -c user.name='KingVacua' -c user.email='KingVacua@users.noreply.github.com' commit -q -m 'Sync shared own-repo healer script'
+          git push origin HEAD:chore/sync-healer-rnext
