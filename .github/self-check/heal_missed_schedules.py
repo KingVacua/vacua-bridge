@@ -1186,7 +1186,9 @@ def check_findings(root, repo_name=""):
     script_path = os.path.join(root, *SCRIPT_REL.split("/"))
     workflow_path = os.path.join(root, *SELF_WORKFLOW.split("/"))
     test_path = os.path.join(root, *TEST_REL.split("/"))
-    if not os.path.isfile(script_path) and not os.path.isfile(workflow_path) and not os.path.isfile(test_path):
+    # Only the canonical repo carries the script and its safety test. Carrier repos
+    # carry the shared workflow, and P63 checks it there.
+    if not os.path.isfile(script_path) and not os.path.isfile(test_path):
         return []
 
     def label(rel):
