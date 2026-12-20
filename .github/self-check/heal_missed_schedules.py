@@ -3,8 +3,18 @@
 
 This file is copied into every self-check repository as
 `.github/self-check/heal_missed_schedules.py`. It runs inside that repository's
-own `self-check` workflow on a scheduled run only, with the repository's own
-`GITHUB_TOKEN`. No secret, no outside timer and no other repository is needed.
+own `self-check` workflow or its own `heal-schedules.yml` workflow, with the
+repository's own `GITHUB_TOKEN`. No secret, no outside timer and no other
+repository is needed.
+
+Two modes share one file:
+
+- default (old cross-repo self-check step): runs only on a scheduled event and
+dispatches a workflow older than twice its cron period.
+- `--own-repo` mode: heals only the repository it runs in, accepts a scheduled
+run or a manual `workflow_dispatch` run, dispatches a workflow older than its
+expected cron gap, supports `--dry-run`, prints a checked/dispatched/skipped
+summary and keeps one in-place `Missed schedule healing` issue.
 
 What one run does:
 
@@ -44,12 +54,28 @@ import urllib.request
 
 API = "https://api.github.com"
 TOKEN_ENV = "GH_TOKEN"
+TOKEN_ENV_NAMES = ("GH_TOKEN", "GITHUB_TOKEN")
 USER_AGENT = "kingvacua-self-heal"
 DEFAULT_COOLDOWN_MINUTES = 60
+MAX_COOLDOWN_MINUTES = 7 * 24 * 60
 MAX_STATE_ENTRIES = 400
 MAX_INPUT_BYTES = 1024 * 1024
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MIN_TIME = dt.datetime(2000, 1, 1, tzinfo=dt.timezone.utc)
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+RULE = "P62"
+ISSUE_TITLE = "Missed schedule healing"
+ISSUE_MARKER = "<!-- schedule-heal-summary -->"
+SELF_WORKFLOW = ".github/workflows/heal-schedules.yml"
+SCRIPT_REL = "scripts/heal_missed_schedules.py"
+COPY_REL = ".github/self-check/heal_missed_schedules.py"
+TEST_REL = "tests/test_heal_own_schedules.py"
+REQUIRED_TESTS = (
+    "test_heals_one_missed_job",
+    "test_skips_job_inside_gap",
+    "test_refuses_second_dispatch_inside_hour",
+    "test_refuses_repo_it_does_not_own",
+)
 CRON_LINE = re.compile(r"^\s*-\s*cron:\s*['\"]?([^'\"#\n]+?)['\"]?\s*(?:#.*)?$", re.MULTILINE)
 NAME_LINE = re.compile(r"^name:\s*(.+?)\s*$", re.MULTILINE)
 SCHEDULE_LINE = re.compile(r"^\s*schedule:\s*(?:#.*)?$", re.MULTILINE)
@@ -427,12 +453,14 @@ def scheduled_workflows(root, now, errors=None):
         match = NAME_LINE.search(text)
         name = match.group(1).strip().strip("'\"") if match else filename
         name = _short(name, 120) or filename
+        dispatchable = bool(re.search(r"(?m)^\s*workflow_dispatch\s*:", text))
         out.append({
             "name": name,
             "file": filename,
             "path": base_rel + "/" + filename,
             "crons": unique,
             "period_minutes": min(periods),
+            "dispatchable": dispatchable,
         })
     return out
 
@@ -504,6 +532,9 @@ class Client:
     def post(self, path, data=None):
         return self.request(path, "POST", data or {})
 
+    def patch(self, path, data=None):
+        return self.request(path, "PATCH", data or {})
+
 
 # --- state -----------------------------------------------------------------
 
@@ -574,12 +605,340 @@ def self_check_key(repo, workflow, now):
     return "%s|%s|%s" % (repo, workflow["name"], now.strftime("%Y-%m-%d"))
 
 
+# --- own-repo mode ---------------------------------------------------------
+
+
+def _stamp(now):
+    return now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _duration(minutes):
+    total = int(round(float(minutes)))
+    if total < 60:
+        return "%dm" % total
+    hours, mins = divmod(total, 60)
+    if hours < 24:
+        return "%dh %dm" % (hours, mins) if mins else "%dh" % hours
+    days, hours = divmod(hours, 24)
+    return "%dd %dh" % (days, hours) if hours else "%dd" % days
+
+
+def own_repo_name(value):
+    """Return the repository this run owns, or raise ValueError."""
+    repo = str(value or os.environ.get("GITHUB_REPOSITORY", "") or "").strip().strip("/")
+    if not REPO_RE.fullmatch(repo):
+        raise ValueError("repo must look like owner/name")
+    env_repo = os.environ.get("GITHUB_REPOSITORY", "").strip().strip("/")
+    if env_repo and repo != env_repo:
+        raise ValueError(
+            "refusing repository %s: this healer only runs in %s" % (repo, env_repo)
+        )
+    return repo
+
+
+def _issue_pages(client, repo):
+    issues = []
+    for page in range(1, 6):
+        data = client.get(
+            "/repos/%s/issues?state=all&per_page=100&sort=created&direction=desc&page=%d"
+            % (repo, page)
+        )
+        if not isinstance(data, list):
+            raise ApiError("issues response is not a list")
+        issues.extend(
+            item for item in data if isinstance(item, dict) and "pull_request" not in item
+        )
+        if len(data) < 100:
+            break
+    return issues
+
+
+def find_summary_issue(client, repo):
+    matches = []
+    for issue in _issue_pages(client, repo):
+        title = str(issue.get("title") or "")
+        body = str(issue.get("body") or "")
+        if title == ISSUE_TITLE or ISSUE_MARKER in body:
+            matches.append(issue)
+    if not matches:
+        return None
+    opened = [item for item in matches if str(item.get("state") or "").lower() == "open"]
+    pool = opened or matches
+
+    def _number(issue):
+        try:
+            return int(issue.get("number"))
+        except (TypeError, ValueError):
+            return 10 ** 18
+
+    return sorted(pool, key=_number)[0]
+
+
+def render_summary(repo, healed, now, checked=0, skipped=0):
+    lines = [
+        ISSUE_MARKER,
+        "# %s" % ISSUE_TITLE,
+        "",
+        "Last heal on %s (UTC) in `%s`." % (_stamp(now), repo),
+        "",
+        "Checked %d workflow(s); dispatched %d; skipped %d."
+        % (checked, len(healed), skipped),
+        "",
+        "| Workflow | Last run age | Expected gap | Action |",
+        "| --- | --- | --- | --- |",
+    ]
+    for item in healed:
+        lines.append(
+            "| `%s` (%s) | %s | %s | dispatched on main |"
+            % (
+                item["file"],
+                _short(item["name"], 120),
+                _duration(item["age_minutes"]),
+                _duration(item["gap_minutes"]),
+            )
+        )
+    lines.extend(
+        [
+            "",
+            "This issue is updated in place each time the own-repo healer "
+            "dispatches a missed scheduled workflow.",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def update_summary_issue(client, repo, healed, now, checked=0, skipped=0):
+    body = render_summary(repo, healed, now, checked, skipped)
+    existing = find_summary_issue(client, repo)
+    if existing is not None:
+        number = existing.get("number")
+        payload = {"body": body}
+        if str(existing.get("state") or "").lower() != "open":
+            payload["state"] = "open"
+        client.patch("/repos/%s/issues/%s" % (repo, number), payload)
+        return "updated", number
+    created = client.post(
+        "/repos/%s/issues" % repo,
+        {
+            "title": ISSUE_TITLE,
+            "body": body,
+            "assignees": [repo.split("/", 1)[0]],
+        },
+    )
+    number = created.get("number") if isinstance(created, dict) else None
+    return "created", number
+
+
+def _newest_run(payload, now):
+    if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
+        raise ApiError("response has no workflow_runs list")
+    newest = None
+    for run in payload["workflow_runs"]:
+        if not isinstance(run, dict):
+            continue
+        status = run.get("status")
+        if status is not None and str(status).strip() not in ("", "completed"):
+            continue
+        moment = None
+        for field in ("created_at", "run_started_at", "updated_at"):
+            value = run.get(field)
+            if value not in (None, ""):
+                moment = _parse_time(value, now)
+                if moment is not None:
+                    break
+        if moment is not None and (newest is None or moment > newest):
+            newest = moment
+    return newest
+
+
+def _run_own(args, now, client):
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=dt.timezone.utc)
+    now = now.astimezone(dt.timezone.utc)
+    try:
+        repo = own_repo_name(getattr(args, "repo", ""))
+    except ValueError as error:
+        print("Error: %s" % error, file=sys.stderr)
+        return 1
+    root = os.path.abspath(getattr(args, "root", ".") or ".")
+    if not os.path.isdir(root):
+        print("Error: %s: is not a directory" % root, file=sys.stderr)
+        return 1
+    state_path = os.path.abspath(getattr(args, "state", "status/heal.json") or "status/heal.json")
+    try:
+        raw_cooldown = getattr(args, "cooldown_minutes", DEFAULT_COOLDOWN_MINUTES)
+        if isinstance(raw_cooldown, bool):
+            raise ValueError("bool")
+        cooldown = int(raw_cooldown)
+        if cooldown < 0 or cooldown > MAX_COOLDOWN_MINUTES:
+            raise ValueError("range")
+    except (TypeError, ValueError):
+        print(
+            "Error: cooldown minutes must be a whole number from 0 to %d"
+            % MAX_COOLDOWN_MINUTES,
+            file=sys.stderr,
+        )
+        return 1
+    dry_run = bool(getattr(args, "dry_run", False))
+    try:
+        state = trim_state(load_state(state_path, root, now))
+    except InputError as error:
+        print("Error: %s: %s" % (error.path, error.reason), file=sys.stderr)
+        return 1
+    errors = []
+    workflows = scheduled_workflows(root, now, errors)
+    print(
+        "heal: schedule map: %d workflow file(s), %d parse error(s)."
+        % (len(workflows), len(errors))
+    )
+    for rel, reason in errors:
+        print("heal: skip %s: %s" % (rel, reason))
+    if client is None:
+        print("Error: no API client is available", file=sys.stderr)
+        return 1
+    self_file = self_workflow_file(getattr(args, "self_workflow", ""))
+    self_name = (getattr(args, "self_name", "") or "").strip()
+    healed = []
+    skipped = 0
+    for workflow in workflows:
+        filename = workflow["file"]
+        rel = workflow["path"]
+        if (
+            rel == SELF_WORKFLOW
+            or filename == os.path.basename(SELF_WORKFLOW)
+            or (self_file and filename == self_file)
+            or (self_name and workflow["name"] == self_name)
+        ):
+            print("heal: skip %s: this is the healer workflow." % filename)
+            skipped += 1
+            continue
+        key = dispatch_key(repo, workflow)
+        if on_cooldown(state, key, now, cooldown):
+            print(
+                "heal: skip %s: on cooldown (not dispatched twice inside %s)."
+                % (filename, _duration(cooldown))
+            )
+            skipped += 1
+            continue
+        if not workflow.get("dispatchable"):
+            print("heal: skip %s: workflow has no workflow_dispatch trigger." % filename)
+            skipped += 1
+            continue
+        encoded = urllib.parse.quote(filename, safe="")
+        runs_path = (
+            "/repos/%s/actions/workflows/%s/runs"
+            "?branch=main&status=completed&per_page=1" % (repo, encoded)
+        )
+        try:
+            payload = client.get(runs_path)
+        except LimitReached as error:
+            print("heal: %s; stopped." % _short(error))
+            return 0
+        except Exception as error:  # noqa: BLE001 - one unreadable run list is plain
+            print(
+                "heal: skip %s: cannot read runs (%s)."
+                % (filename, _short(error, 160))
+            )
+            skipped += 1
+            continue
+        try:
+            newest = _newest_run(payload, now)
+        except ApiError as error:
+            print(
+                "heal: skip %s: cannot read runs (%s)."
+                % (filename, _short(error, 160))
+            )
+            skipped += 1
+            continue
+        if newest is None:
+            print("heal: skip %s: no completed run on main yet." % filename)
+            skipped += 1
+            continue
+        age = max(0.0, (now - newest).total_seconds() / 60.0)
+        gap = workflow["period_minutes"]
+        if age <= gap:
+            print(
+                "heal: skip %s: last run %s old, inside expected gap %s."
+                % (filename, _duration(age), _duration(gap))
+            )
+            skipped += 1
+            continue
+        age_int = int(age)
+        if dry_run:
+            print(
+                "heal: dry-run: would dispatch %s (%s): last run %s old, "
+                "expected gap %s."
+                % (filename, workflow["name"], _duration(age), _duration(gap))
+            )
+            continue
+        dispatch_path = "/repos/%s/actions/workflows/%s/dispatches" % (repo, encoded)
+        try:
+            client.post(dispatch_path, {"ref": "main"})
+        except LimitReached as error:
+            print("heal: %s; stopped." % _short(error))
+            return 0
+        except Exception as error:  # noqa: BLE001 - one failed dispatch is plain
+            print(
+                "heal: dispatch failed for %s (%s); skipped."
+                % (filename, _short(error, 160))
+            )
+            skipped += 1
+            continue
+        stamp = _stamp(now)
+        state["dispatches"][key] = stamp
+        state["dispatches"][self_check_key(repo, workflow, now)] = stamp
+        try:
+            save_state(state_path, trim_state(state), root)
+        except (InputError, OSError) as error:
+            print("Error: %s" % _short(error, 300), file=sys.stderr)
+            return 1
+        healed.append(
+            {
+                "file": filename,
+                "name": workflow["name"],
+                "age_minutes": age_int,
+                "gap_minutes": gap,
+            }
+        )
+        print(
+            "heal: dispatched %s (%s): last run %s old, expected gap %s."
+            % (filename, workflow["name"], _duration(age), _duration(gap))
+        )
+    if healed:
+        try:
+            action, number = update_summary_issue(
+                client, repo, healed, now, len(workflows), skipped
+            )
+            print("heal: summary issue %s (#%s)." % (action, number))
+        except Exception as error:  # noqa: BLE001 - the dispatch already stands
+            print(
+                "heal: summary issue update failed (%s); dispatch stands."
+                % _short(error, 160)
+            )
+    print(
+        "heal: checked %d workflow(s); dispatched %d; skipped %d; dry_run=%s."
+        % (len(workflows), len(healed), skipped, "true" if dry_run else "false")
+    )
+    return 0
+
+
 # --- one heal run ----------------------------------------------------------
 
 
 def run(args, now=None, client=None):
     """Check each scheduled workflow once and dispatch only the stale ones."""
     now = now or dt.datetime.now(dt.timezone.utc)
+    if getattr(args, "own_repo", False):
+        if client is None:
+            return 0
+        lock = acquire_state_lock(getattr(args, "state", "status/heal.json"))
+        if lock is None:
+            print("heal: skipped: another run holds the state lock.")
+            return 0
+        try:
+            return _run_own(args, now, client)
+        finally:
+            release_state_lock(lock)
     event = (getattr(args, "event", None) or os.environ.get("GITHUB_EVENT_NAME", "")).strip()
     if event != "schedule":
         print("heal: skipped: event is %s, not schedule." % (event or "unset"))
@@ -738,23 +1097,203 @@ def main(argv=None):
     parser.add_argument("--self-workflow", default=os.environ.get("GITHUB_WORKFLOW_REF", ""))
     parser.add_argument("--self-name", default=os.environ.get("GITHUB_WORKFLOW", ""))
     parser.add_argument("--cooldown-minutes", type=int, default=DEFAULT_COOLDOWN_MINUTES)
+    parser.add_argument(
+        "--own-repo",
+        action="store_true",
+        help="heal only the repository this run is in and keep one summary issue in place",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print what would be dispatched and write no dispatch, state or issue",
+    )
     try:
         args = parser.parse_args(argv)
     except ValueError as error:
         print("Error: %s" % _short(error, 240), file=sys.stderr)
         return 1
-    if args.event.strip() != "schedule":
+    if not args.own_repo and args.event.strip() != "schedule":
         print("heal: skipped: event is %s, not schedule." % (args.event.strip() or "unset"))
         return 0
-    token = os.environ.get(TOKEN_ENV, "").strip()
+    token = ""
+    for name in TOKEN_ENV_NAMES:
+        token = os.environ.get(name, "").strip()
+        if token:
+            break
     if not token:
-        print("heal: GH_TOKEN is not set; cannot dispatch missed schedules.")
+        print("heal: GH_TOKEN or GITHUB_TOKEN is not set; cannot dispatch missed schedules.")
         return 0
     try:
         return run(args, client=Client(token))
     except Exception as error:  # noqa: BLE001 - a repair miss must not fail the check
         print("heal: cannot dispatch missed schedules (%s); skipped." % _short(error, 300))
         return 0
+
+
+# --- P62 checker -----------------------------------------------------------
+
+
+def _checker_text(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _line_of(text, needle):
+    index = text.find(needle)
+    if index < 0:
+        return 1
+    return text.count("\n", 0, index) + 1
+
+
+def _thirty_minute_cron_problem(crons):
+    if not crons:
+        return "workflow has no on.schedule cron; add a 30-minute schedule"
+    try:
+        pairs = set()
+        for cron in crons:
+            fields = cron.split()
+            if len(fields) != 5:
+                raise ValueError("cron must have 5 fields")
+            hours = expand(fields[1], 0, 23)
+            minutes = expand(fields[0], 0, 59)
+            for hour in hours:
+                for minute in minutes:
+                    pairs.add((hour, minute))
+    except Exception as error:  # noqa: BLE001 - unreadable cron is a P62 finding
+        return "cannot parse workflow cron: %s" % _short(error, 120)
+    for hour in range(24):
+        minutes = sorted(minute for h, minute in pairs if h == hour)
+        if not minutes:
+            return "schedule does not fire in UTC hour %02d; it must run every 30 minutes" % hour
+        gaps = []
+        for index, minute in enumerate(minutes):
+            following = minutes[index + 1] if index + 1 < len(minutes) else minutes[0] + 60
+            gaps.append(following - minute)
+        if max(gaps) > 30:
+            return (
+                "schedule fires every %d minutes at UTC; it must run every 30 minutes"
+                % max(gaps)
+            )
+    return None
+
+
+def check_findings(root, repo_name=""):
+    """Return P62 findings for the canonical own-repo healer."""
+    root = os.path.abspath(root)
+    script_path = os.path.join(root, *SCRIPT_REL.split("/"))
+    workflow_path = os.path.join(root, *SELF_WORKFLOW.split("/"))
+    test_path = os.path.join(root, *TEST_REL.split("/"))
+    if not os.path.isfile(script_path) and not os.path.isfile(workflow_path) and not os.path.isfile(test_path):
+        return []
+
+    def label(rel):
+        return "%s/%s" % (repo_name, rel) if repo_name else rel
+
+    findings = []
+    if not os.path.isfile(script_path):
+        findings.append((label(SCRIPT_REL), 1, RULE, "shared schedule healer script is missing (K-81)."))
+    if not os.path.isfile(workflow_path):
+        findings.append(
+            (
+                label(SELF_WORKFLOW),
+                1,
+                RULE,
+                "own-repo schedule healer workflow is missing; add a 30-minute "
+                "workflow at .github/workflows/heal-schedules.yml (K-81).",
+            )
+        )
+    if os.path.isfile(script_path):
+        script_text = _checker_text(script_path)
+        if script_text is None:
+            findings.append(
+                (label(SCRIPT_REL), 1, RULE, "healer script cannot be read (K-81).")
+            )
+        else:
+            checks = (
+                (r"--own-repo", "healer script must accept --own-repo (K-81).", "--own-repo"),
+                (r"--dry-run", "healer script must accept --dry-run so a manual run writes nothing (K-81).", "--dry-run"),
+                (r"(?m)^DEFAULT_COOLDOWN_MINUTES\s*=\s*60\s*$", "DEFAULT_COOLDOWN_MINUTES must stay 60: the same workflow must not be dispatched twice inside one hour (K-81).", "DEFAULT_COOLDOWN_MINUTES"),
+                (r"(?m)^ISSUE_TITLE\s*=\s*['\"]Missed schedule healing['\"]\s*$", "healer script must keep the in-place summary issue title 'Missed schedule healing' (K-81).", "ISSUE_TITLE"),
+                (r"(?m)^ISSUE_MARKER\s*=\s*['\"]<!-- schedule-heal-summary -->['\"]\s*$", "healer script must keep the summary issue marker <!-- schedule-heal-summary --> (K-81).", "ISSUE_MARKER"),
+                (r"inside expected gap", "own-repo healer must skip a job still inside its expected cron gap (K-81).", "inside expected gap"),
+                (r"this is the healer workflow", "own-repo healer must skip itself and never dispatch the healer workflow (K-81).", "this is the healer workflow"),
+                (r"GITHUB_REPOSITORY", "own-repo healer must refuse a repository other than the one it runs in (K-81).", "GITHUB_REPOSITORY"),
+            )
+            for pattern, message, needle in checks:
+                if not re.search(pattern, script_text, re.M):
+                    findings.append((label(SCRIPT_REL), _line_of(script_text, needle), RULE, message))
+    if os.path.isfile(workflow_path):
+        workflow_value = _checker_text(workflow_path)
+        if workflow_value is None:
+            findings.append(
+                (label(SELF_WORKFLOW), 1, RULE, "healer workflow cannot be read (K-81).")
+            )
+        else:
+            crons = [cron.strip() for cron in CRON_LINE.findall(workflow_value)]
+            problem = _thirty_minute_cron_problem(crons)
+            if problem:
+                findings.append(
+                    (
+                        label(SELF_WORKFLOW),
+                        _line_of(workflow_value, "cron:"),
+                        RULE,
+                        problem + " (K-81).",
+                    )
+                )
+            needed = (
+                ".github/self-check/heal_missed_schedules.py",
+                "--own-repo",
+                "workflow_dispatch",
+                "dry_run",
+                "github.token",
+                "actions: write",
+                "issues: write",
+                "contents: write",
+                "$GITHUB_REPOSITORY",
+                "GITHUB_TOKEN is not set",
+            )
+            for needle in needed:
+                if needle not in workflow_value:
+                    findings.append(
+                        (
+                            label(SELF_WORKFLOW),
+                            _line_of(workflow_value, "name:"),
+                            RULE,
+                            "healer workflow is missing `%s`; it must use the built-in "
+                            "token, own repository only, dry-run, dispatch and issue "
+                            "write scopes (K-81)." % needle,
+                        )
+                    )
+    if os.path.isfile(script_path) or os.path.isfile(workflow_path):
+        test_value = _checker_text(test_path)
+        names = set(re.findall(r"(?m)^\s*def\s+(test_[A-Za-z0-9_]+)\s*\(", test_value or ""))
+        for required in REQUIRED_TESTS:
+            if required not in names:
+                findings.append(
+                    (
+                        label(TEST_REL),
+                        1,
+                        RULE,
+                        "healer safety test `%s` is missing (K-81)." % required,
+                    )
+                )
+    unique, seen = [], set()
+    for item in findings:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    unique.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return unique
+
+
+def check(root, repo_name=""):
+    return [
+        "%s:%d: %s %s" % (label, line, rule, message)
+        for label, line, rule, message in check_findings(root, repo_name)
+    ]
 
 
 if __name__ == "__main__":
