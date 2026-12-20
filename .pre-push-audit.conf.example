@@ -9,10 +9,16 @@
 # BLOCK_BEHIND=1        # block when the branch is behind the remote (default 1)
 # BLOCK_LINT=1          # block when linters fail (default 1)
 # BLOCK_TESTS=1         # block when the test suite fails (default 1)
+# BLOCK_GODOT=1         # block when an available Godot headless check fails (default 1)
 
 # ── Timeouts (seconds) ────────────────────────────────────────────────────────
 # TEST_TIMEOUT=600      # test suite timeout (default 600)
 # LINT_TIMEOUT=300      # per-linter timeout (default 300)
+# GODOT_TIMEOUT=420     # headless play-through check timeout (default 420)
+
+# Godot binary for the headless checks: put it on PATH as godot/godot4, or set
+# GODOT_BIN in the environment. When no Godot is found, those two rows are
+# skipped so a Python-only audit runner still passes.
 
 # ── Audit log ─────────────────────────────────────────────────────────────────
 # LOG_ENABLED=1         # append one JSON line per push attempt (default 1)

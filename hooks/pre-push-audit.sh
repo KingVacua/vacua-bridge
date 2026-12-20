@@ -46,6 +46,7 @@ BLOCK_GODOT=1         # block push when an available Godot headless check fails
 TEST_TIMEOUT=600      # test suite timeout, seconds
 LINT_TIMEOUT=300      # per-linter timeout, seconds
 GODOT_TIMEOUT=420     # headless play-through check timeout, seconds
+MAX_STEP_OUTPUT_BYTES=1048576  # captured output per step, bytes
 LOG_ENABLED=1
 # --git-dir, not ".git": in a worktree .git is a file, not a directory.
 LOG_FILE="$(git rev-parse --git-dir 2>/dev/null || echo .git)/pre-push-audit.log"
@@ -86,6 +87,26 @@ fi
 
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 
+# Replace non-ASCII/non-printable bytes in captured output, and cap line length.
+plain_output() {
+  LC_ALL=C tr -c '\012\040-\176' '?' \
+    | LC_ALL=C awk '{ if (length($0) > 240) $0 = substr($0, 1, 237) "..."; print }'
+}
+
+safe_inline() {  # safe_inline <text>
+  printf '%s' "$1" | LC_ALL=C tr -c '\040-\176' '?' \
+    | LC_ALL=C awk '{ if (length($0) > 240) $0 = substr($0, 1, 237) "..."; printf "%s", $0 }'
+}
+
+display_text() {  # valid UTF-8 for a summary row; controls become ?
+  if command -v iconv >/dev/null 2>&1; then
+    printf '%s' "$1" | iconv -f UTF-8 -t UTF-8 -c 2>/dev/null \
+      | LC_ALL=C tr '\000-\010\013\014\016-\037\177' '?'
+  else
+    safe_inline "$1"
+  fi
+}
+
 # ── Output helpers ────────────────────────────────────────────────────────────
 say()  { printf '%s\n' "$*"; }
 hdr()  { say ""; say "${B}${BLU}── $* ──${R}"; }
@@ -116,42 +137,91 @@ if [ -z "$AUDIT_TMP" ] || [ ! -d "$AUDIT_TMP" ]; then
 fi
 trap 'rm -rf "$AUDIT_TMP"' EXIT
 STEP_STATUS=0
+STEP_ERROR=0
 STEP_OUT="$AUDIT_TMP/step.out"
+STEP_TRUNC="$AUDIT_TMP/step.truncated"
+
+step_printed_error() {
+  LC_ALL=C grep -qE '^[[:space:]]*((ERROR|Error|error):|Traceback \(most recent call last\):|(FAILED|FAIL)[[:space:]:])|^[[:space:]]*[A-Za-z_][A-Za-z0-9_.]*(Error|Exception):' "$STEP_OUT" 2>/dev/null
+}
+
+step_reported_success() {
+  if LC_ALL=C grep -qE '^Ran [0-9]+ tests? in ' "$STEP_OUT" 2>/dev/null \
+    && LC_ALL=C grep -qE '^OK( \([^)]*\))?$' "$STEP_OUT" 2>/dev/null; then
+    return 0
+  fi
+  LC_ALL=C grep -qE '^=+ .*[0-9]+ passed.* =+$' "$STEP_OUT" 2>/dev/null
+}
+
+step_ok() { [ "$STEP_STATUS" -eq 0 ] && [ "$STEP_ERROR" -eq 0 ]; }
+step_error_only() { [ "$STEP_STATUS" -eq 0 ] && [ "$STEP_ERROR" -eq 1 ]; }
+
+cap_step_output() {  # cap_step_output <max-bytes> <marker-file>
+  LC_ALL=C awk -v max="$1" -v marker="$2" '
+    BEGIN { used = 0; truncated = 0 }
+    {
+      if (!truncated) {
+        chunk = $0 ORS
+        if (used + length(chunk) > max) {
+          chunk = substr(chunk, 1, max - used)
+          truncated = 1
+        }
+        printf "%s", chunk
+        used += length(chunk)
+      }
+    }
+    END { if (truncated) print "1" > marker }
+  '
+}
 
 run_step() {  # run_step <timeout-secs> <command...>
   local secs="$1"; shift
   : > "$STEP_OUT"
+  : > "$STEP_TRUNC"
   if [ -n "$TIMEOUT_BIN" ]; then
-    "$TIMEOUT_BIN" --foreground "$secs" "$@" > "$STEP_OUT" 2>&1 < /dev/null
+    "$TIMEOUT_BIN" --foreground "$secs" "$@" 2>&1 < /dev/null \
+      | cap_step_output "$MAX_STEP_OUTPUT_BYTES" "$STEP_TRUNC" > "$STEP_OUT"
   else
-    "$@" > "$STEP_OUT" 2>&1 < /dev/null
+    "$@" 2>&1 < /dev/null \
+      | cap_step_output "$MAX_STEP_OUTPUT_BYTES" "$STEP_TRUNC" > "$STEP_OUT"
   fi
-  STEP_STATUS=$?
+  STEP_STATUS=${PIPESTATUS[0]}
+  if [ -s "$STEP_TRUNC" ]; then
+    printf '\n[output truncated after %s bytes]\n' "$MAX_STEP_OUTPUT_BYTES" >> "$STEP_OUT"
+  fi
+  STEP_ERROR=0
+  if [ "$STEP_STATUS" -eq 0 ] && step_printed_error && ! step_reported_success; then
+    STEP_ERROR=1
+  fi
   return 0
 }
 
 show_tail() {  # show_tail <file> [lines]
-  tail -n "${2:-20}" "$1" 2>/dev/null | sed 's/^/      /'
+  tail -n "${2:-20}" "$1" 2>/dev/null | plain_output | sed 's/^/      /'
 }
 
 show_failures() {  # show_failures <file> [lines]
   # Pull the failing test names and a short reason out of the captured output.
   # Fall back to the tail when the runner printed no line we can recognise.
   local file="$1" limit="${2:-20}" found
-  found="$(awk -v limit="$limit" '
+  found="$(LC_ALL=C awk -v limit="$limit" '
     function trim(s) { gsub(/^[ \t]+/, "", s); gsub(/[ \t]+$/, "", s); return s }
     function short(s) { s = trim(s); if (length(s) > 220) s = substr(s, 1, 217) "..."; return s }
     function flush() {
       if (pending != "") {
-        if (reason != "") single[++single_n] = short(pending " \342\200\224 " reason)
-        else single[++single_n] = short(pending)
+        if (single_n < 200) {
+          if (reason != "") single[++single_n] = short(pending " \342\200\224 " reason)
+          else single[++single_n] = short(pending)
+        }
         pending = ""; reason = ""
       }
     }
     function flush_section() {
       if (sec_name != "") {
-        if (sec_reason != "") sec[++sec_n] = short(sec_name " \342\200\224 " sec_reason)
-        else sec[++sec_n] = short(sec_name)
+        if (sec_n < 200) {
+          if (sec_reason != "") sec[++sec_n] = short(sec_name " \342\200\224 " sec_reason)
+          else sec[++sec_n] = short(sec_name)
+        }
         sec_name = ""; sec_reason = ""; in_sec = 0
       }
     }
@@ -179,8 +249,10 @@ show_failures() {  # show_failures <file> [lines]
       # pytest and other single-line failure summaries.
       if (line ~ /^[ \t]*(FAILED|ERROR)[ \t]+[^ (]/ || line ~ /^[ \t]*test [^ ]+ \.\.\. FAILED/) {
         flush()
-        sum_type[++sum_n] = (t ~ /^ERROR /) ? "ERROR" : "FAILED"
-        sum[sum_n] = short(t)
+        if (sum_n < 200) {
+          sum_type[++sum_n] = (t ~ /^ERROR /) ? "ERROR" : "FAILED"
+          sum[sum_n] = short(t)
+        }
         next
       }
       # unittest failure or error header.
@@ -232,7 +304,7 @@ show_failures() {  # show_failures <file> [lines]
         print sum[i]; n++
       }
     }
-  ' "$file" 2>/dev/null)"
+  ' "$file" 2>/dev/null | plain_output)"
   if [ -n "$found" ]; then
     printf '%s\n' "$found" | sed 's/^/      /'
   else
@@ -252,14 +324,21 @@ npm_ready() {  # true when npm scripts can run without spurious failure
 
 # ── Gate 1: pending merge conflicts ───────────────────────────────────────────
 check_conflicts() {
-  local gitdir in_progress="" unmerged markers
+  local gitdir in_progress="" unmerged markers entry unmerged_file
   gitdir="$(git rev-parse --git-dir)"
 
   [ -f "$gitdir/MERGE_HEAD" ]        && in_progress="merge"
   [ -f "$gitdir/CHERRY_PICK_HEAD" ] && in_progress="${in_progress:+$in_progress + }cherry-pick"
   [ -f "$gitdir/REVERT_HEAD" ]      && in_progress="${in_progress:+$in_progress + }revert"
 
-  unmerged="$(git ls-files -u 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ')"
+  unmerged_file="$AUDIT_TMP/unmerged"
+  : > "$unmerged_file"
+  while IFS= read -r -d '' entry; do
+    safe_inline "${entry#*$'\t'}" >> "$unmerged_file"
+    printf '\n' >> "$unmerged_file"
+  done < <(git ls-files -u -z 2>/dev/null)
+  unmerged="$(LC_ALL=C sort -u "$unmerged_file" 2>/dev/null \
+    | awk 'NF { printf "%s%s", sep, $0; sep=" " }')"
   # An end-of-line marker and a bare ======= separator count as conflicts too.
   markers="$(git grep -n -I -E '^(<<<<<<<|>>>>>>>|\|\|\|\|\|\|\|)( |$)|^=======[[:space:]]*$' -- . 2>/dev/null | head -10 || true)"
 
@@ -269,7 +348,7 @@ check_conflicts() {
     [ -n "$unmerged" ]    && bad "unmerged paths: $unmerged"
     if [ -n "$markers" ]; then
       bad "leftover conflict markers in tracked files:"
-      printf '%s\n' "$markers" | sed 's/^/      /'
+      printf '%s\n' "$markers" | plain_output | sed 's/^/      /'
     fi
   else
     record PASS "merge conflicts" "no unmerged paths or markers"
@@ -286,19 +365,21 @@ check_clean_tree() {
     record FAIL "working tree" "uncommitted changes present"
     [ "$staged"   -eq 1 ] && bad "staged changes (git diff --cached)"
     [ "$unstaged" -eq 1 ] && bad "unstaged changes (git diff)"
-    git status --short 2>/dev/null | sed 's/^/      /'
+    git status --short 2>/dev/null | plain_output | sed 's/^/      /'
   else
     record PASS "working tree" "clean — nothing staged or unstaged"
   fi
 
   if [ "$WARN_UNTRACKED" = "1" ]; then
-    local untracked count
+    local untracked count n=0 f
     untracked="$(git ls-files --others --exclude-standard 2>/dev/null)"
     if [ -n "$untracked" ]; then
-      count="$(printf '%s\n' "$untracked" | wc -l | tr -d ' ')"
+      while IFS= read -r -d '' f; do n=$((n+1)); done \
+        < <(git ls-files --others --exclude-standard -z 2>/dev/null)
+      count="$n"
       record WARN "untracked files" "$count file(s) not in git"
       warn "untracked file(s) — not pushed, but review before they pile up:"
-      printf '%s\n' "$untracked" | head -10 | sed 's/^/      /'
+      printf '%s\n' "$untracked" | head -10 | plain_output | sed 's/^/      /'
     fi
   fi
 }
@@ -313,19 +394,21 @@ check_divergence() {  # check_divergence <local-commit> <remote-sha-raw> <refnam
     return 0
   fi
 
+  local shown_lref
+  shown_lref="$(display_text "$lref")"
   rc_="$(to_commit "$rsha")"
   if [ -z "$rc_" ]; then
     # Remote sha known from push negotiation but its objects are absent
     # locally: the remote is provably ahead. Block with a clear fix.
     record FAIL "divergence [$lref]" "remote has commits you have not fetched"
-    bad "remote state for $lref is unknown locally (missing objects)"
+    bad "remote state for $shown_lref is unknown locally (missing objects)"
     note "fix: git fetch, then re-run the audit"
     return 0
   fi
 
   counts="$(git rev-list --left-right --count "$rc_...$lc" 2>/dev/null)" || {
     record FAIL "divergence [$lref]" "cannot compare with remote — run git fetch"
-    warn "cannot compare $lref with remote — run: git fetch"
+    warn "cannot compare $shown_lref with remote — run: git fetch"
     return 0
   }
   # rev-list --count output is TAB-separated; read splits on any whitespace
@@ -333,7 +416,7 @@ check_divergence() {  # check_divergence <local-commit> <remote-sha-raw> <refnam
   case "${behind:-}${ahead:-}" in
     *[!0-9]*|'')
       record WARN "divergence [$lref]" "unparsable remote comparison — run git fetch"
-      warn "cannot parse divergence for $lref — run: git fetch"
+      warn "cannot parse divergence for $shown_lref — run: git fetch"
       return 0
       ;;
   esac
@@ -344,21 +427,33 @@ check_divergence() {  # check_divergence <local-commit> <remote-sha-raw> <refnam
     merge_out="$(git merge-tree --write-tree --name-only "$lc" "$rc_" 2>/dev/null)"; merge_rc=$?
     if [ "$merge_rc" -eq 1 ]; then
       record FAIL "divergence [$lref]" "behind $behind and trial merge CONFLICTS"
-      bad "$lref is behind 'remote' by $behind commit(s)"
+      bad "$shown_lref is behind 'remote' by $behind commit(s)"
       bad "trial merge reports conflicts — resolve locally first:"
-      printf '%s\n' "$merge_out" | tail -n +2 \
+      printf '%s\n' "$merge_out" | tail -n +2 | plain_output \
         | grep -vE '^(Auto-merging|CONFLICT|warning:|fatal:|error:)' | head -10 | sed 's/^/      /'
       note "fix: git pull --rebase  (resolve, then re-run the audit)"
     elif [ "$merge_rc" -eq 0 ]; then
       record FAIL "divergence [$lref]" "behind $behind (merge would be clean)"
-      bad "$lref is behind remote by $behind commit(s) — push would be rejected"
+      bad "$shown_lref is behind remote by $behind commit(s) — push would be rejected"
       note "fix: git pull --rebase"
     else
       record WARN "divergence [$lref]" "behind $behind (trial merge unavailable on this git)"
-      warn "$lref is behind remote by $behind commit(s) — run: git pull --rebase"
+      warn "$shown_lref is behind remote by $behind commit(s) — run: git pull --rebase"
     fi
   else
     record PASS "divergence [$lref]" "up to date (ahead $ahead)"
+  fi
+}
+
+lint_step() {  # uses sum/failed from check_lint
+  if step_ok; then
+    sum+="$1 ok; "
+  elif step_error_only; then
+    failed=1; sum+="$1 exited 0 but printed an error; "
+    bad "$2 exited 0 but printed an error:"; show_tail "$STEP_OUT"
+  else
+    failed=1; sum+="$1 FAILED; "
+    bad "$2 failed:"; show_tail "$STEP_OUT"
   fi
 }
 
@@ -371,54 +466,54 @@ check_lint() {
     if npm_ready && grep -q '"lint"' package.json 2>/dev/null && command -v npm >/dev/null 2>&1; then
       ran=$((ran+1))
       run_step "$LINT_TIMEOUT" npm run lint --silent
-      if [ "$STEP_STATUS" -eq 0 ]; then sum+="npm lint ok; "
-      else failed=1; sum+="npm lint FAILED; "; bad "'npm run lint' failed:"; show_tail "$STEP_OUT"; fi
+      lint_step "npm lint" "'npm run lint'"
     fi
     if [ -x node_modules/.bin/eslint ]; then
       local js=()
-      while IFS= read -r f; do
+      while IFS= read -r -d '' f || [ -n "$f" ]; do
+        [ -n "$f" ] || continue
         case "$f" in
-          *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs) [ -n "$f" ] && js+=("$f") ;;
+          *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs) js+=("./$f") ;;
         esac
-      done <<< "$CHANGED_FILES"
+      done < "$CHANGED_FILE"
       if [ "${#js[@]}" -gt 0 ]; then
         ran=$((ran+1))
         run_step "$LINT_TIMEOUT" npx --no-install eslint --no-error-on-unmatched-pattern "${js[@]}"
-        if [ "$STEP_STATUS" -eq 0 ]; then sum+="eslint ok; "
-        else failed=1; sum+="eslint FAILED; "; bad "eslint failed:"; show_tail "$STEP_OUT"; fi
+        lint_step "eslint" "eslint"
       fi
     fi
     if [ -x node_modules/.bin/prettier ]; then
       local pretty=()
-      while IFS= read -r f; do
+      while IFS= read -r -d '' f || [ -n "$f" ]; do
+        [ -n "$f" ] || continue
         case "$f" in
           *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs|*.css|*.scss|*.json|*.md|*.yaml|*.yml)
-            [ -n "$f" ] && pretty+=("$f") ;;
+            pretty+=("./$f") ;;
         esac
-      done <<< "$CHANGED_FILES"
+      done < "$CHANGED_FILE"
       if [ "${#pretty[@]}" -gt 0 ]; then
         ran=$((ran+1))
         run_step "$LINT_TIMEOUT" npx --no-install prettier --check "${pretty[@]}"
-        if [ "$STEP_STATUS" -eq 0 ]; then sum+="prettier ok; "
-        else failed=1; sum+="prettier FAILED; "; bad "prettier --check failed:"; show_tail "$STEP_OUT"; fi
+        lint_step "prettier" "prettier --check"
       fi
     fi
   fi
 
   # Python
   local py=()
-  while IFS= read -r f; do case "$f" in *.py) [ -n "$f" ] && py+=("$f");; esac; done <<< "$CHANGED_FILES"
+  while IFS= read -r -d '' f || [ -n "$f" ]; do
+    [ -n "$f" ] || continue
+    case "$f" in *.py) py+=("./$f");; esac
+  done < "$CHANGED_FILE"
   if [ "${#py[@]}" -gt 0 ]; then
     if command -v ruff >/dev/null 2>&1; then
       ran=$((ran+1))
       run_step "$LINT_TIMEOUT" ruff check "${py[@]}"
-      if [ "$STEP_STATUS" -eq 0 ]; then sum+="ruff ok; "
-      else failed=1; sum+="ruff FAILED; "; bad "ruff check failed:"; show_tail "$STEP_OUT"; fi
+      lint_step "ruff" "ruff check"
     elif command -v flake8 >/dev/null 2>&1; then
       ran=$((ran+1))
       run_step "$LINT_TIMEOUT" flake8 "${py[@]}"
-      if [ "$STEP_STATUS" -eq 0 ]; then sum+="flake8 ok; "
-      else failed=1; sum+="flake8 FAILED; "; bad "flake8 failed:"; show_tail "$STEP_OUT"; fi
+      lint_step "flake8" "flake8"
     fi
   fi
 
@@ -427,23 +522,23 @@ check_lint() {
     ran=$((ran+1))
     if command -v golangci-lint >/dev/null 2>&1; then
       run_step "$LINT_TIMEOUT" golangci-lint run
-      if [ "$STEP_STATUS" -eq 0 ]; then sum+="golangci-lint ok; "
-      else failed=1; sum+="golangci-lint FAILED; "; bad "golangci-lint failed:"; show_tail "$STEP_OUT"; fi
+      lint_step "golangci-lint" "golangci-lint"
     else
       run_step "$LINT_TIMEOUT" go vet ./...
-      if [ "$STEP_STATUS" -eq 0 ]; then sum+="go vet ok; "
-      else failed=1; sum+="go vet FAILED; "; bad "go vet failed:"; show_tail "$STEP_OUT"; fi
+      lint_step "go vet" "go vet"
     fi
   fi
 
   # Shell
   local sh=()
-  while IFS= read -r f; do case "$f" in *.sh|*.bash) [ -n "$f" ] && sh+=("$f");; esac; done <<< "$CHANGED_FILES"
+  while IFS= read -r -d '' f || [ -n "$f" ]; do
+    [ -n "$f" ] || continue
+    case "$f" in *.sh|*.bash) sh+=("./$f");; esac
+  done < "$CHANGED_FILE"
   if [ "${#sh[@]}" -gt 0 ] && command -v shellcheck >/dev/null 2>&1; then
     ran=$((ran+1))
     run_step "$LINT_TIMEOUT" shellcheck "${sh[@]}"
-    if [ "$STEP_STATUS" -eq 0 ]; then sum+="shellcheck ok; "
-    else failed=1; sum+="shellcheck FAILED; "; bad "shellcheck failed:"; show_tail "$STEP_OUT"; fi
+    lint_step "shellcheck" "shellcheck"
   fi
 
   if [ "$ran" -eq 0 ]; then
@@ -487,8 +582,12 @@ check_tests() {
     return 0
   fi
 
-  if [ "$STEP_STATUS" -eq 0 ]; then
+  if step_ok; then
     record PASS "tests" "$label passed"
+  elif step_error_only; then
+    record FAIL "tests" "$label exited 0 but printed an error"
+    bad "$label exited 0 but printed an error — failing tests:"
+    show_failures "$STEP_OUT" 20
   else
     if [ "$STEP_STATUS" -eq 124 ]; then
       label="$label (timed out after ${TEST_TIMEOUT}s)"
@@ -517,12 +616,14 @@ check_headless_checks() {
   fi
   local failed=0
   run_step "$GODOT_TIMEOUT" "$godot_bin" --headless --path game --script res://tests/play_through_check.gd
-  if [ "$STEP_STATUS" -eq 0 ] && grep -q "PLAY THROUGH OK" "$STEP_OUT"; then
+  if step_ok && grep -q "PLAY THROUGH OK" "$STEP_OUT"; then
     record PASS "play through" "play through check passed"
   else
     failed=1
     if [ "$STEP_STATUS" -eq 124 ]; then
       record FAIL "play through" "timed out after ${GODOT_TIMEOUT}s"
+    elif step_error_only; then
+      record FAIL "play through" "exited 0 but printed an error"
     else
       record FAIL "play through" "godot exited $STEP_STATUS"
     fi
@@ -530,12 +631,14 @@ check_headless_checks() {
     show_failures "$STEP_OUT" 20
   fi
   run_step "$GODOT_TIMEOUT" "$godot_bin" --headless --path game --script res://tests/guide_drift_check.gd
-  if [ "$STEP_STATUS" -eq 0 ] && grep -q "GUIDE OK" "$STEP_OUT"; then
+  if step_ok && grep -q "GUIDE OK" "$STEP_OUT"; then
     record PASS "guide drift" "play guide drift check passed"
   else
     failed=1
     if [ "$STEP_STATUS" -eq 124 ]; then
       record FAIL "guide drift" "timed out after ${GODOT_TIMEOUT}s"
+    elif step_error_only; then
+      record FAIL "guide drift" "exited 0 but printed an error"
     else
       record FAIL "guide drift" "godot exited $STEP_STATUS"
     fi
@@ -543,6 +646,18 @@ check_headless_checks() {
     show_failures "$STEP_OUT" 20
   fi
   return "$failed"
+}
+
+json_escape() {
+  local s
+  s="$(printf '%s' "$1" | LC_ALL=C tr -c '\011\012\015\040-\176' '?'; printf x)"
+  s="${s%x}"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
 }
 
 # ── Audit log (one JSON line per attempt) ─────────────────────────────────────
@@ -554,12 +669,7 @@ log_attempt() {  # log_attempt <allowed|blocked>
   fi
   local result="$1" fails="" f
   for f in ${FAILURES[@]+"${FAILURES[@]}"}; do
-    f="${f//\\/\\\\}"
-    f="${f//\"/\\\"}"
-    f="${f//$'\n'/\\n}"
-    f="${f//$'\r'/\\r}"
-    f="${f//$'\t'/\\t}"
-    fails+="\"$f\","
+    fails+="\"$(json_escape "$f")\","
   done
   fails="${fails%,}"
   mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
@@ -572,7 +682,7 @@ log_attempt() {  # log_attempt <allowed|blocked>
 print_summary() {
   say ""
   say "${B}  audit summary${R}"
-  local i st icon
+  local i st icon label detail
   for i in "${!ROW_LABELS[@]}"; do
     st="${ROW_STATUS[$i]}"
     case "$st" in
@@ -581,7 +691,9 @@ print_summary() {
       FAIL) icon="${RED}✗${R}" ;;
       SKIP) icon="${DIM}·${R}" ;;
     esac
-    printf '   %s  %-28s %s\n' "$icon" "${ROW_LABELS[$i]}" "${ROW_DETAIL[$i]}"
+    label="$(display_text "${ROW_LABELS[$i]}")"
+    detail="$(display_text "${ROW_DETAIL[$i]}")"
+    printf '   %s  %-28s %s\n' "$icon" "$label" "$detail"
   done
   say ""
   if [ "$FAIL_COUNT" -gt 0 ]; then
@@ -666,11 +778,13 @@ main() {
     check_divergence "$lc" "$rsha" "$lref"
   done
 
-  # Files being pushed (for scoped linting)
-  CHANGED_FILES=""
+  # Files being pushed (for scoped linting), NUL-separated so odd names survive.
+  CHANGED_FILE="$AUDIT_TMP/changed"
+  : > "$CHANGED_FILE"
   if [ -n "$PRIMARY_LC" ]; then
     if [ -n "$PRIMARY_RC" ]; then
-      CHANGED_FILES="$(git diff --name-only "$PRIMARY_RC" "$PRIMARY_LC" 2>/dev/null || true)"
+      git diff --name-only -z "$PRIMARY_RC" "$PRIMARY_LC" > "$CHANGED_FILE" 2>/dev/null \
+        || : > "$CHANGED_FILE"
     else
       base=""
       local cand
@@ -679,7 +793,8 @@ main() {
         [ -n "$base" ] && break
       done
       if [ -n "$base" ]; then
-        CHANGED_FILES="$(git diff --name-only "$base" "$PRIMARY_LC" 2>/dev/null || true)"
+        git diff --name-only -z "$base" "$PRIMARY_LC" > "$CHANGED_FILE" 2>/dev/null \
+          || : > "$CHANGED_FILE"
       fi
     fi
   fi
