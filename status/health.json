@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "KingVacua/vacua-bridge",
-  "changed_at": "2026-12-21T06:43:32Z",
+  "changed_at": "2026-12-21T09:39:07Z",
   "maintenance": false,
   "window_local": "02:00-03:00",
   "window_tz": "America/Chicago",
@@ -11,15 +11,22 @@
       "repo": "KingVacua/vacua-bridge",
       "newest": {
         "workflow": "self-check",
-        "sha": "217f5fa",
+        "sha": "bdf941e",
         "conclusion": "in_progress",
-        "started_at": "2026-12-21T06:43:10Z"
+        "started_at": "2026-12-21T09:38:58Z"
       },
-      "late": [],
+      "late": [
+        {
+          "workflow": "heal missed schedules",
+          "file": "heal-schedules.yml",
+          "last": "2026-12-21T06:42:58Z",
+          "reason": "quiet for 176 minutes"
+        }
+      ],
       "failed": [],
       "healed": [],
       "skipped": [],
-      "checked_at": "2026-12-21T06:43:32Z",
+      "checked_at": "2026-12-21T09:39:07Z",
       "window_local": "02:00-03:00",
       "window_tz": "America/Chicago",
       "window_utc": "08:00-09:00 UTC",
