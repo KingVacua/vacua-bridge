@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pre-push-audit-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
