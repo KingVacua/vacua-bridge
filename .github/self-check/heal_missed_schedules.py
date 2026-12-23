@@ -19,20 +19,33 @@ summary and keeps one in-place `Missed schedule healing` issue.
 What one run does:
 
 1. Lists the workflows in this checkout that have a `schedule` trigger.
-2. For each one, except the workflow that is running it, reads the newest
-   completed run with one GitHub API call.
-3. When the newest completed run is older than twice the cron period, dispatches
-   that workflow by file name with `workflow_dispatch`, then prints one plain
-   line with the workflow, its age and that it was dispatched.
-4. A small cooldown in `status/heal.json` stops a badly delayed scheduler from
+2. For each one, except the workflow that is running it, reads recent `main`
+   runs with one GitHub API call.
+3. Skips a workflow that already has a run queued or in progress (any active
+   run status), so a pending run is never doubled or piled up.
+4. Skips a workflow whose newest completed run was `skipped` or blocked before
+   start by the runner quota or billing, with one plain line; that is not a
+   missed schedule.
+5. Skips a workflow with no run history on `main` yet, with one plain line: a
+   new workflow has no baseline, and P61 reports a truly dead new schedule as
+   `NEVER RAN`.
+6. When the newest completed run is older than twice the cron period (or the
+   expected cron gap in `--own-repo` mode), dispatches that workflow by file
+   name with `workflow_dispatch`, then prints one plain line with the workflow,
+   its age and that it was dispatched.
+7. A small cooldown in `status/heal.json` stops a badly delayed scheduler from
    dispatching the same workflow again in a storm. The same entry is also read
    by `self_check.py`, so the two steps do not dispatch the same workflow twice
    in one run.
+8. The own-repo mode keeps one `Missed schedule healing` issue in place. It
+   never opens a second issue, and it updates the body and writes one comment
+   only when the facts change; a repeat with the same facts does nothing.
 
 The heal never loops and never dispatches the workflow it runs in. Fresh
 workflows do nothing. A missing token, a token that cannot dispatch, a dispatch
-error or the API rate limit prints one clear line and exits 0: a repair miss
-must not fail the self-check.
+error (including HTTP 403 or 422) or the API rate limit prints one clear line
+and exits 0: a repair miss must not fail the self-check and must not open or
+update an issue when no dispatch succeeded.
 
 Plain Python 3, no third-party packages.
 """
@@ -77,8 +90,18 @@ REQUIRED_TESTS = (
     "test_refuses_repo_it_does_not_own",
     "test_skips_workflow_whose_newest_run_is_queued",
     "test_skips_workflow_whose_newest_run_is_in_progress",
+    "test_skips_workflow_with_any_active_run_even_when_newest_is_completed",
+    "test_skips_run_skipped_by_quota_or_billing",
+    "test_new_workflow_with_no_run_history_is_left_alone",
+    "test_dispatch_403_and_422_print_one_line_and_do_not_duplicate_issue",
+    "test_issue_comment_only_when_facts_change",
 )
 ACTIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
+SKIPPED_CONCLUSIONS = ("skipped",)
+BILLING_OR_QUOTA_RE = re.compile(
+    r"(?i)(?:recent account payments have failed|spending limit needs to be increased"
+    r"|actions budget is preventing further use|exceeded your usage limit|runner quota)"
+)
 CRON_LINE = re.compile(r"^\s*-\s*cron:\s*['\"]?([^'\"#\n]+?)['\"]?\s*(?:#.*)?$", re.MULTILINE)
 NAME_LINE = re.compile(r"^name:\s*(.+?)\s*$", re.MULTILINE)
 SCHEDULE_LINE = re.compile(r"^\s*schedule:\s*(?:#.*)?$", re.MULTILINE)
@@ -512,20 +535,27 @@ class Client:
                 raw = response.read()
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as error:
+            code = error.code
             headers = error.headers or {}
-            if error.code == 429 or (
-                error.code == 403
+            # HTTPError is a file-like response in Python 3.14; close it before
+            # raising so its wrapper does not warn later during cleanup.
+            try:
+                error.close()
+            except Exception:  # noqa: BLE001 - closing a failed response must not hide it
+                pass
+            if code == 429 or (
+                code == 403
                 and (
                     headers.get("X-RateLimit-Remaining") == "0"
                     or headers.get("Retry-After") is not None
                 )
             ):
-                raise LimitReached(path) from error
-            if error.code == 404:
+                raise LimitReached("HTTP %d on %s %s (API rate limit)" % (code, method, path)) from error
+            if code == 404:
                 if method == "GET":
                     return None
                 raise NotFound("HTTP 404 on %s %s" % (method, path)) from error
-            raise ApiError("HTTP %d on %s %s" % (error.code, method, path)) from error
+            raise ApiError("HTTP %d on %s %s" % (code, method, path)) from error
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             raise ApiError("network error: %s" % getattr(error, "reason", error)) from error
 
@@ -677,13 +707,9 @@ def find_summary_issue(client, repo):
     return sorted(pool, key=_number)[0]
 
 
-def render_summary(repo, healed, now, checked=0, skipped=0):
+def summary_facts(healed, checked=0, skipped=0):
+    """The stable facts stored in the summary issue, without the timestamp."""
     lines = [
-        ISSUE_MARKER,
-        "# %s" % ISSUE_TITLE,
-        "",
-        "Last heal on %s (UTC) in `%s`." % (_stamp(now), repo),
-        "",
         "Checked %d workflow(s); dispatched %d; skipped %d."
         % (checked, len(healed), skipped),
         "",
@@ -700,25 +726,59 @@ def render_summary(repo, healed, now, checked=0, skipped=0):
                 _duration(item["gap_minutes"]),
             )
         )
-    lines.extend(
-        [
-            "",
-            "This issue is updated in place each time the own-repo healer "
-            "dispatches a missed scheduled workflow.",
-        ]
-    )
+    return "\n".join(lines)
+
+
+def render_summary(repo, healed, now, checked=0, skipped=0):
+    lines = [
+        ISSUE_MARKER,
+        "# %s" % ISSUE_TITLE,
+        "",
+        "Last heal on %s (UTC) in `%s`." % (_stamp(now), repo),
+        "",
+        summary_facts(healed, checked, skipped),
+        "",
+        "This issue is updated in place only when the facts change; one comment "
+        "is added when they do.",
+    ]
     return "\n".join(lines) + "\n"
+
+
+def summary_facts_in(body):
+    """Return the facts part of an issue body, ignoring the timestamp line."""
+    text = str(body or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = []
+    for line in text.splitlines():
+        if line.startswith("Last heal on "):
+            continue
+        if line.startswith("This issue is updated in place"):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
 
 
 def update_summary_issue(client, repo, healed, now, checked=0, skipped=0):
     body = render_summary(repo, healed, now, checked, skipped)
+    facts = summary_facts(healed, checked, skipped)
     existing = find_summary_issue(client, repo)
     if existing is not None:
         number = existing.get("number")
+        was_open = str(existing.get("state") or "").lower() == "open"
+        same_facts = summary_facts_in(existing.get("body")) == summary_facts_in(body)
+        if same_facts and was_open:
+            return "unchanged", number
         payload = {"body": body}
-        if str(existing.get("state") or "").lower() != "open":
+        if not was_open:
             payload["state"] = "open"
         client.patch("/repos/%s/issues/%s" % (repo, number), payload)
+        if not same_facts:
+            client.post(
+                "/repos/%s/issues/%s/comments" % (repo, number),
+                {
+                    "body": "Schedule healing facts changed on %s.\n\n%s"
+                    % (_stamp(now), facts)
+                },
+            )
         return "updated", number
     created = client.post(
         "/repos/%s/issues" % repo,
@@ -732,24 +792,47 @@ def update_summary_issue(client, repo, healed, now, checked=0, skipped=0):
     return "created", number
 
 
+def _run_moment(run, now, fields=("created_at", "run_started_at", "updated_at")):
+    for field in fields:
+        value = run.get(field)
+        if value not in (None, ""):
+            moment = _parse_time(value, now)
+            if moment is not None:
+                return moment
+    return None
+
+
+def _run_text(run, field):
+    value = run.get(field)
+    return str(value).strip().lower() if value is not None else ""
+
+
+def _active_run_status(payload):
+    """Return the first active run status in a run list, or an empty string."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
+        raise ApiError("response has no workflow_runs list")
+    for run in payload["workflow_runs"]:
+        if not isinstance(run, dict):
+            continue
+        status = _run_text(run, "status")
+        if status in ACTIVE_RUN_STATUSES:
+            return status
+    return ""
+
+
 def _newest_run_info(payload, now):
+    """Return (moment, status, conclusion, run id) for the newest run."""
     if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
         raise ApiError("response has no workflow_runs list")
     newest = None
     for run in payload["workflow_runs"]:
         if not isinstance(run, dict):
             continue
-        status = run.get("status")
-        status_text = str(status).strip().lower() if status is not None else ""
-        moment = None
-        for field in ("created_at", "run_started_at", "updated_at"):
-            value = run.get(field)
-            if value not in (None, ""):
-                moment = _parse_time(value, now)
-                if moment is not None:
-                    break
+        status_text = _run_text(run, "status")
+        conclusion = _run_text(run, "conclusion")
+        moment = _run_moment(run, now)
         if moment is not None and (newest is None or moment > newest[0]):
-            newest = (moment, status_text)
+            newest = (moment, status_text, conclusion, _run_id(run.get("id")))
     return newest
 
 
@@ -758,6 +841,45 @@ def _newest_run(payload, now):
     if info is not None and info[1] in ("", "completed"):
         return info[0]
     return None
+
+
+def _quota_or_billing_reason(client, repo, run_id):
+    """Return the billing or runner-quota annotation for a blocked run, or ''."""
+    if run_id is None:
+        return ""
+    try:
+        jobs = client.get(
+            "/repos/%s/actions/runs/%s/jobs?per_page=100" % (repo, run_id)
+        )
+    except Exception:  # noqa: BLE001 - an unreadable job list is not a quota reason
+        return ""
+    items = jobs.get("jobs") if isinstance(jobs, dict) else None
+    if not isinstance(items, list):
+        return ""
+    for job in items:
+        if not isinstance(job, dict):
+            continue
+        steps = job.get("steps")
+        if isinstance(steps, list) and steps:
+            continue
+        job_id = _run_id(job.get("id"))
+        if job_id is None:
+            continue
+        try:
+            annotations = client.get(
+                "/repos/%s/check-runs/%s/annotations?per_page=100" % (repo, job_id)
+            )
+        except Exception:  # noqa: BLE001 - one unreadable annotation list is not quota
+            continue
+        if not isinstance(annotations, list):
+            continue
+        for note in annotations:
+            if not isinstance(note, dict):
+                continue
+            message = str(note.get("message") or "")
+            if BILLING_OR_QUOTA_RE.search(message):
+                return _short(message, 120)
+    return ""
 
 
 def _run_own(args, now, client):
@@ -851,6 +973,7 @@ def _run_own(args, now, client):
             skipped += 1
             continue
         try:
+            active = _active_run_status(payload)
             info = _newest_run_info(payload, now)
         except ApiError as error:
             print(
@@ -859,23 +982,34 @@ def _run_own(args, now, client):
             )
             skipped += 1
             continue
-        if info is None:
-            print("heal: skip %s: no completed run on main yet." % filename)
-            skipped += 1
-            continue
-        newest, run_status = info
-        if run_status in ACTIVE_RUN_STATUSES:
-            label = "queued or in progress" if run_status in ("queued", "in_progress") else run_status
+        if active:
+            label = "queued or in progress" if active in ("queued", "in_progress") else active
             print(
                 "heal: skip %s: newest run is %s (%s)."
-                % (filename, label, run_status)
+                % (filename, label, active)
             )
             skipped += 1
             continue
+        if info is None:
+            print(
+                "heal: skip %s: no completed run on main yet; new workflows are left alone."
+                % filename
+            )
+            skipped += 1
+            continue
+        newest, run_status, conclusion, run_id = info
         if run_status not in ("", "completed"):
             print(
                 "heal: skip %s: newest run is %s, not completed."
                 % (filename, run_status)
+            )
+            skipped += 1
+            continue
+        if conclusion in SKIPPED_CONCLUSIONS:
+            print(
+                "heal: skip %s: last run was skipped by the runner quota or billing "
+                "(%s); not counted as a missed schedule."
+                % (filename, conclusion)
             )
             skipped += 1
             continue
@@ -885,6 +1019,15 @@ def _run_own(args, now, client):
             print(
                 "heal: skip %s: last run %s old, inside expected gap %s."
                 % (filename, _duration(age), _duration(gap))
+            )
+            skipped += 1
+            continue
+        reason = _quota_or_billing_reason(client, repo, run_id)
+        if reason:
+            print(
+                "heal: skip %s: last run was skipped by the runner quota or billing "
+                "(%s); not counted as a missed schedule."
+                % (filename, reason)
             )
             skipped += 1
             continue
@@ -1097,10 +1240,31 @@ def _run_locked(args, now, client, repo, root):
             seen_ids.add(str(run_id))
             completed.append((item, moment))
         if not completed:
+            print(
+                "heal: %s has no run history on main yet; new workflows are left alone."
+                % workflow["name"]
+            )
             continue
+        completed.sort(key=lambda pair: pair[1], reverse=True)
         newest, moment = completed[0]
+        newest_conclusion = _run_text(newest, "conclusion")
+        if newest_conclusion in SKIPPED_CONCLUSIONS:
+            print(
+                "heal: %s last run was skipped by the runner quota or billing (%s); "
+                "not counted as a missed schedule."
+                % (workflow["name"], newest_conclusion)
+            )
+            continue
         age = int((now - moment).total_seconds() / 60)
         if age <= 2 * workflow["period_minutes"]:
+            continue
+        reason = _quota_or_billing_reason(client, repo, _run_id(newest.get("id")))
+        if reason:
+            print(
+                "heal: %s last run was skipped by the runner quota or billing (%s); "
+                "not counted as a missed schedule."
+                % (workflow["name"], reason)
+            )
             continue
         dispatch_path = "/repos/%s/actions/workflows/%s/dispatches" % (repo, encoded)
         try:
@@ -1268,6 +1432,14 @@ def check_findings(root, repo_name=""):
                 (r"GITHUB_REPOSITORY", "own-repo healer must refuse a repository other than the one it runs in (K-81).", "GITHUB_REPOSITORY"),
                 (r"(?m)^ACTIVE_RUN_STATUSES\s*=\s*\([^)]*['\"]queued['\"][^)]*['\"]in_progress['\"]", "own-repo healer must treat queued and in_progress runs as active so it skips a workflow whose newest run is queued or in progress (K-83).", "ACTIVE_RUN_STATUSES"),
                 (r"newest run is queued or in progress", "own-repo healer must say when it skips a workflow whose newest run is queued or in progress (K-83).", "newest run is queued or in progress"),
+                (r"active = _active_run_status\(payload\)", "own-repo healer must check every recent run for an active status, so a queued or running run is never dispatched again (K-83).", "active = _active_run_status"),
+                (r"(?m)^SKIPPED_CONCLUSIONS\s*=\s*\([^)]*['\"]skipped['\"]", "healer must treat a skipped run as a skip conclusion, not a missed schedule (K-96).", "SKIPPED_CONCLUSIONS"),
+                (r"last run was skipped by the runner quota or billing", "healer must skip a run skipped or blocked by the runner quota or billing with one plain line (K-96).", "last run was skipped by the runner quota or billing"),
+                (r"new workflows are left alone", "healer must skip a workflow with no run history on main and state the rule (K-96).", "new workflows are left alone"),
+                (r"dispatch failed for", "healer must report a failed dispatch, including HTTP 403 or 422, in one plain line and keep going (K-96).", "dispatch failed for"),
+                (r"summary_facts_in\(", "own-repo healer must compare the issue facts so the issue is updated only when they change (K-96).", "summary_facts_in("),
+                (r"same_facts and was_open", "own-repo healer must leave the summary issue alone when the facts did not change (K-96).", "same_facts and was_open"),
+                (r"Schedule healing facts changed", "own-repo healer must add one comment when the issue facts change (K-96).", "Schedule healing facts changed"),
             )
             for pattern, message, needle in checks:
                 if not re.search(pattern, script_text, re.M):
