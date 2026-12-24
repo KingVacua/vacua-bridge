@@ -577,7 +577,7 @@ def load_state(path, root=None, now=None):
     path = os.path.abspath(path)
     if root is not None and not _inside(root, path):
         raise InputError(path, "resolves outside the repository")
-    if not os.path.lexists(path):
+    if not os.path.exists(path):
         return state
     text = _read_text(path, base=root)
     if not text.strip():
@@ -1026,8 +1026,8 @@ def _run_own(args, now, client):
         if reason:
             print(
                 "heal: skip %s: last run was skipped by the runner quota or billing "
-                "(%s); not counted as a missed schedule."
-                % (filename, reason)
+                "(GitHub reported a quota or billing stop); not counted as a missed schedule."
+                % filename
             )
             skipped += 1
             continue
@@ -1261,9 +1261,9 @@ def _run_locked(args, now, client, repo, root):
         reason = _quota_or_billing_reason(client, repo, _run_id(newest.get("id")))
         if reason:
             print(
-                "heal: %s last run was skipped by the runner quota or billing (%s); "
-                "not counted as a missed schedule."
-                % (workflow["name"], reason)
+                "heal: %s last run was skipped by the runner quota or billing "
+                "(GitHub reported a quota or billing stop); not counted as a missed schedule."
+                % workflow["name"]
             )
             continue
         dispatch_path = "/repos/%s/actions/workflows/%s/dispatches" % (repo, encoded)
