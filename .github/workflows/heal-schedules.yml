@@ -8,6 +8,8 @@
 # summary issue updated in place. Uses only this repository's own built-in
 # GITHUB_TOKEN; no new secret is needed. The shared canonical workflow lives at
 # .github/workflows/heal-schedules.yml in KingVacua/pre-push-audit.
+# The cooldown state `status/heal.json` is committed to the unprotected
+# `status` branch, never to `main`.
 name: heal missed schedules
 
 on:
@@ -25,8 +27,8 @@ on:
 
 permissions: {}
 
-# One run at a time, in the same group as the other writers to main
-# (self-check and uptime), so commits to status/heal.json never race.
+# One run at a time, in the same group as the other status writers, so commits
+# to the `status` branch never race.
 concurrency:
   group: status-writers-main
   cancel-in-progress: false
@@ -45,12 +47,22 @@ jobs:
     timeout-minutes: 10
     permissions:
       actions: write   # dispatch this repository's own workflows
-      contents: write  # commit status/heal.json cooldown state
+      contents: write  # commit status/heal.json cooldown state to the status branch
       issues: write    # create or update one summary issue in this repository
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Load the cooldown state from the status branch
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$(dirname "$HEAL_STATE")"
+          if git fetch --quiet --depth=1 origin status:refs/remotes/origin/status 2>/dev/null; then
+            if git cat-file -e "origin/status:$HEAL_STATE" 2>/dev/null; then
+              git show "origin/status:$HEAL_STATE" > "$HEAL_STATE"
+            fi
+          fi
 
       - name: Heal missed schedules (dry run)
         if: ${{ inputs.dry_run == true }}
@@ -95,39 +107,57 @@ jobs:
         run: |
           set -Eeuo pipefail
           mkdir -p "$(dirname "$HEAL_STATE")"
-          git add -A -- status
-          if git diff --cached --quiet; then
-            echo "No change to $HEAL_STATE."
-            exit 0
-          fi
-          git commit -q -m "heal: record dispatched schedules"
+          cp "$HEAL_STATE" "$RUNNER_TEMP/heal.json"
           # The token reaches git through a local config file, never argv.
           git config --local http.https://github.com/.extraheader \
             "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          # Another writer may have pushed first; take its commit before pushing.
-          git pull --rebase --quiet origin main
-          if git push --quiet origin HEAD:main; then
-            echo "State pushed."
+          # Take the status branch when it exists; create it from this commit once.
+          if git fetch --quiet --depth=1 origin status:refs/remotes/origin/status 2>/dev/null; then
+            git checkout -f -q -B status origin/status
           else
-            # Main moved while this job ran. Re-sync with main, keep this run's
-            # cooldown state, and try once more.
-            echo "Push rejected; re-syncing with origin/main and retrying once."
-            cp "$HEAL_STATE" "$RUNNER_TEMP/heal.json"
-            git fetch --quiet origin main
-            git reset --hard --quiet origin/main
-            mkdir -p "$(dirname "$HEAL_STATE")"
-            cp "$RUNNER_TEMP/heal.json" "$HEAL_STATE"
-            git add -- "$HEAL_STATE"
-            if git diff --cached --quiet; then
-              echo "The state on main is already current."
+            git checkout -f -q -B status
+          fi
+          mkdir -p "$(dirname "$HEAL_STATE")"
+          cp "$RUNNER_TEMP/heal.json" "$HEAL_STATE"
+          git add -A -- status
+          if git diff --cached --quiet; then
+            echo "The state on the status branch is already current."
+          else
+            git commit -q -m "heal: record dispatched schedules"
+            if git push --quiet origin HEAD:status 2> "$RUNNER_TEMP/heal-push.err"; then
+              echo "State pushed to the status branch."
             else
-              git commit -q -m "heal: record dispatched schedules"
-              if ! git push --quiet origin HEAD:main; then
-                echo "::error title=State not written::The heal state could not be pushed to main after one retry."
-                git config --local --unset http.https://github.com/.extraheader
-                exit 1
+              cat "$RUNNER_TEMP/heal-push.err" >&2
+              # The status branch moved while this job ran. Re-sync with it,
+              # keep this run's cooldown state, and try once more.
+              echo "Push rejected; re-syncing with origin/status and retrying once."
+              cp "$HEAL_STATE" "$RUNNER_TEMP/heal-keep.json"
+              if git fetch --quiet --depth=1 origin status:refs/remotes/origin/status 2>/dev/null; then
+                git reset --hard --quiet origin/status
               fi
-              echo "State pushed on the second try."
+              mkdir -p "$(dirname "$HEAL_STATE")"
+              cp "$RUNNER_TEMP/heal-keep.json" "$HEAL_STATE"
+              git add -A -- status
+              if git diff --cached --quiet; then
+                echo "The state on the status branch is already current."
+              else
+                git commit -q -m "heal: record dispatched schedules"
+                if git push --quiet origin HEAD:status 2> "$RUNNER_TEMP/heal-push.err"; then
+                  echo "State pushed to the status branch on the second try."
+                else
+                  cat "$RUNNER_TEMP/heal-push.err" >&2
+                  if grep -qE "Protected branch update failed|required status checks are expected" "$RUNNER_TEMP/heal-push.err"; then
+                    # The status branch is protected and requires status checks
+                    # that this token push cannot satisfy. Keep this run green
+                    # and report that the state file stayed at the old commit.
+                    echo "::warning title=State not written::the status branch is protected and requires status checks that this token push cannot satisfy. The cooldown state stays at the last committed copy."
+                  else
+                    echo "::error title=State not written::The heal state could not be pushed to the status branch after one retry."
+                    git config --local --unset http.https://github.com/.extraheader
+                    exit 1
+                  fi
+                fi
+              fi
             fi
           fi
           git config --local --unset http.https://github.com/.extraheader
