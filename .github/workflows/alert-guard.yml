@@ -1,0 +1,47 @@
+# Purpose: Check once a week that this repository has no open code scanning or Dependabot alerts.
+# State: live
+# Runs every Monday in the 09:00 UTC hour and by hand. Each repository keeps its
+# own minute so the copies do not all fire in the same minute. It reads the
+# open code scanning alert list and the open Dependabot alert list for this
+# repository with the built-in GITHUB_TOKEN, prints both counts and the alert
+# numbers, and fails red when either count is above 0 so a red run names what to
+# open. It exits 2 when the check itself cannot run. It is read-only: it changes
+# no alert, no comment, no setting and no file, and it pushes nothing.
+name: security alert guard
+
+on:
+  schedule:
+    # Monday in the quiet 09:00 UTC hour. Keep one minute per repository so
+    # the 18 copies do not fire in the same minute; only this minute may differ
+    # from the canonical workflow.
+    - cron: '05 9 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+# One run at a time, so two runs cannot overlap. The ref key keeps a manual run
+# on another branch in its own queue (P78).
+concurrency:
+  group: alert-guard-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Check open alert counts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read              # read the checked-out guard script
+      security-events: read       # list open code scanning alerts
+      vulnerability-alerts: read  # list open Dependabot alerts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fail when an open alert exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/alert_guard.py --repo "$GITHUB_REPOSITORY"
