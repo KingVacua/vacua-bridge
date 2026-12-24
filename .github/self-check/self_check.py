@@ -1107,9 +1107,10 @@ jobs:
             "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           # The other job may have pushed first; take its commit before pushing.
           git pull --rebase --quiet origin main
-          if git push --quiet origin HEAD:main; then
+          if git push --quiet origin HEAD:main 2> "$RUNNER_TEMP/status-push.err"; then
             echo "Status pushed."
           else
+            cat "$RUNNER_TEMP/status-push.err" >&2
             # Main moved while this job ran. Re-sync with main, keep this run's
             # status files, and try once more.
             echo "Push rejected; re-syncing with origin/main and retrying once."
@@ -1122,12 +1123,21 @@ jobs:
               echo "The status on main is already current."
             else
               git commit -q -m "self-check: refresh health status"
-              if ! git push --quiet origin HEAD:main; then
-                echo "::error title=Status not written::The self-check status could not be pushed to main after one retry."
-                git config --local --unset http.https://github.com/.extraheader
-                exit 1
+              if ! git push --quiet origin HEAD:main 2> "$RUNNER_TEMP/status-push.err"; then
+                cat "$RUNNER_TEMP/status-push.err" >&2
+                if grep -qE "Protected branch update failed|required status checks are expected" "$RUNNER_TEMP/status-push.err"; then
+                  # main has required status checks. A token push of a new
+                  # commit cannot satisfy them, so keep this run green and
+                  # report that the status file stayed at the old commit.
+                  echo "::warning title=Status not written::main is protected and requires status checks that this token push cannot satisfy. The status file stays at the last committed copy."
+                else
+                  echo "::error title=Status not written::The self-check status could not be pushed to main after one retry."
+                  git config --local --unset http.https://github.com/.extraheader
+                  exit 1
+                fi
+              else
+                echo "Status pushed on the second try."
               fi
-              echo "Status pushed on the second try."
             fi
           fi
           git config --local --unset http.https://github.com/.extraheader
@@ -1163,9 +1173,10 @@ jobs:
             "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           # The other job may have pushed first; take its commit before pushing.
           git pull --rebase --quiet origin main
-          if git push --quiet origin HEAD:main; then
+          if git push --quiet origin HEAD:main 2> "$RUNNER_TEMP/keepalive-push.err"; then
             echo "Keepalive pushed."
           else
+            cat "$RUNNER_TEMP/keepalive-push.err" >&2
             # Main moved while this job ran. Re-sync with origin/main, keep this run's
             # line, and try once more.
             echo "Push rejected; re-syncing with origin/main and retrying once."
@@ -1178,12 +1189,21 @@ jobs:
               echo "The keepalive file on main is already current."
             else
               git commit -q -m "keepalive: monthly touch"
-              if ! git push --quiet origin HEAD:main; then
-                echo "::error title=Keepalive not written::The keepalive line could not be pushed to main after one retry."
-                git config --local --unset http.https://github.com/.extraheader
-                exit 1
+              if ! git push --quiet origin HEAD:main 2> "$RUNNER_TEMP/keepalive-push.err"; then
+                cat "$RUNNER_TEMP/keepalive-push.err" >&2
+                if grep -qE "Protected branch update failed|required status checks are expected" "$RUNNER_TEMP/keepalive-push.err"; then
+                  # main has required status checks. A token push of a new
+                  # commit cannot satisfy them, so keep this run green and
+                  # report that the keepalive line stayed at the old commit.
+                  echo "::warning title=Keepalive not written::main is protected and requires status checks that this token push cannot satisfy. The keepalive line stays at the last committed copy."
+                else
+                  echo "::error title=Keepalive not written::The keepalive line could not be pushed to main after one retry."
+                  git config --local --unset http.https://github.com/.extraheader
+                  exit 1
+                fi
+              else
+                echo "Keepalive pushed on the second try."
               fi
-              echo "Keepalive pushed on the second try."
             fi
           fi
           git config --local --unset http.https://github.com/.extraheader
