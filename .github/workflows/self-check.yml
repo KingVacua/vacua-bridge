@@ -10,6 +10,8 @@
 #
 # On day 1 at 04:07 UTC it adds one line to `.github/keepalive.md`, so
 # GitHub does not switch the schedule off after 60 days without activity.
+# Status snapshots and the keepalive line go to the unprotected `status` branch;
+# they are never committed to `main`.
 name: self-check
 
 on:
@@ -43,8 +45,8 @@ jobs:
     if: github.event.schedule == '9,24,39,54 * * * *' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Both jobs push to main. This group is shared with the uptime heartbeat
-    # (the other writer to main), so only one writer pushes at a time.
+    # Both jobs commit to the unprotected `status` branch. This group is shared
+    # with the other status writers, so only one writer pushes at a time.
     concurrency:
       group: status-writers-main
       cancel-in-progress: false
@@ -52,6 +54,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Load the latest status files from the status branch
+        run: |
+          set -Eeuo pipefail
+          mkdir -p status
+          if git fetch --quiet --depth=1 origin status:refs/remotes/origin/status 2>/dev/null; then
+            for file in status/health.json status/heal.json; do
+              if git cat-file -e "origin/status:$file" 2>/dev/null; then
+                git show "origin/status:$file" > "$file"
+              fi
+            done
+          fi
 
       - name: Dispatch scheduled workflows that missed their ticks
         if: github.event_name == 'schedule'
@@ -93,47 +107,60 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
+          mkdir -p status
+          cp status/health.json "$RUNNER_TEMP/health.json"
+          cp status/heal.json "$RUNNER_TEMP/heal.json"
+          # The token reaches git through a local config file, never argv.
+          git config --local http.https://github.com/.extraheader             "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          # Take the status branch when it exists; create it from this commit once.
+          if git fetch --quiet --depth=1 origin status:refs/remotes/origin/status 2>/dev/null; then
+            git checkout -f -q -B status origin/status
+          else
+            git checkout -f -q -B status
+          fi
+          mkdir -p status
+          cp "$RUNNER_TEMP/health.json" status/health.json
+          cp "$RUNNER_TEMP/heal.json" status/heal.json
           git add -A -- status
           if git diff --cached --quiet; then
-            echo "No change to $SELF_CHECK_STATUS."
-            exit 0
-          fi
-          git commit -q -m "self-check: refresh health status"
-          # The token reaches git through a local config file, never argv.
-          git config --local http.https://github.com/.extraheader \
-            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          # The other job may have pushed first; take its commit before pushing.
-          git pull --rebase --quiet origin main
-          if git push --quiet origin HEAD:main 2> "$RUNNER_TEMP/status-push.err"; then
-            echo "Status pushed."
+            echo "The status on the status branch is already current."
           else
-            cat "$RUNNER_TEMP/status-push.err" >&2
-            # Main moved while this job ran. Re-sync with main, keep this run's
-            # status files, and try once more.
-            echo "Push rejected; re-syncing with origin/main and retrying once."
-            cp -a status "$RUNNER_TEMP/status"
-            git fetch --quiet origin main
-            git reset --hard --quiet origin/main
-            cp -a "$RUNNER_TEMP/status/." status/
-            git add -A -- status
-            if git diff --cached --quiet; then
-              echo "The status on main is already current."
+            git commit -q -m "self-check: refresh health status"
+            if git push --quiet origin HEAD:status 2> "$RUNNER_TEMP/status-push.err"; then
+              echo "Status pushed to the status branch."
             else
-              git commit -q -m "self-check: refresh health status"
-              if ! git push --quiet origin HEAD:main 2> "$RUNNER_TEMP/status-push.err"; then
-                cat "$RUNNER_TEMP/status-push.err" >&2
-                if grep -qE "Protected branch update failed|required status checks are expected" "$RUNNER_TEMP/status-push.err"; then
-                  # main has required status checks. A token push of a new
-                  # commit cannot satisfy them, so keep this run green and
-                  # report that the status file stayed at the old commit.
-                  echo "::warning title=Status not written::main is protected and requires status checks that this token push cannot satisfy. The status file stays at the last committed copy."
-                else
-                  echo "::error title=Status not written::The self-check status could not be pushed to main after one retry."
-                  git config --local --unset http.https://github.com/.extraheader
-                  exit 1
-                fi
+              cat "$RUNNER_TEMP/status-push.err" >&2
+              # The status branch moved while this job ran. Re-sync with it,
+              # keep this run's status files, and try once more.
+              echo "Push rejected; re-syncing with origin/status and retrying once."
+              cp status/health.json "$RUNNER_TEMP/health.json"
+              cp status/heal.json "$RUNNER_TEMP/heal.json"
+              if git fetch --quiet --depth=1 origin status:refs/remotes/origin/status 2>/dev/null; then
+                git reset --hard --quiet origin/status
+              fi
+              mkdir -p status
+              cp "$RUNNER_TEMP/health.json" status/health.json
+              cp "$RUNNER_TEMP/heal.json" status/heal.json
+              git add -A -- status
+              if git diff --cached --quiet; then
+                echo "The status on the status branch is already current."
               else
-                echo "Status pushed on the second try."
+                git commit -q -m "self-check: refresh health status"
+                if git push --quiet origin HEAD:status 2> "$RUNNER_TEMP/status-push.err"; then
+                  echo "Status pushed to the status branch on the second try."
+                else
+                  cat "$RUNNER_TEMP/status-push.err" >&2
+                  if grep -qE "Protected branch update failed|required status checks are expected" "$RUNNER_TEMP/status-push.err"; then
+                    # The status branch is protected and requires status checks
+                    # that this token push cannot satisfy. Keep this run green
+                    # and report that the status files stayed at the old commit.
+                    echo "::warning title=Status not written::the status branch is protected and requires status checks that this token push cannot satisfy. The status files stay at the last committed copy."
+                  else
+                    echo "::error title=Status not written::The self-check status could not be pushed to the status branch after one retry."
+                    git config --local --unset http.https://github.com/.extraheader
+                    exit 1
+                  fi
+                fi
               fi
             fi
           fi
@@ -159,47 +186,59 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
+          if git fetch --quiet --depth=1 origin status:refs/remotes/origin/status 2>/dev/null; then
+            if git cat-file -e "origin/status:.github/keepalive.md" 2>/dev/null; then
+              git show "origin/status:.github/keepalive.md" > .github/keepalive.md
+            fi
+          fi
           python3 .github/self-check/self_check.py keepalive --path .github/keepalive.md
           if git diff --quiet -- .github/keepalive.md; then
             echo "The keepalive file already has this month's line."
             exit 0
           fi
+          cp .github/keepalive.md "$RUNNER_TEMP/keepalive.md"
+          # The token reaches git through a local config file, never argv.
+          git config --local http.https://github.com/.extraheader             "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          # Take the status branch when it exists; create it from this commit once.
+          if git fetch --quiet --depth=1 origin status:refs/remotes/origin/status 2>/dev/null; then
+            git checkout -f -q -B status origin/status
+          else
+            git checkout -f -q -B status
+          fi
+          cp "$RUNNER_TEMP/keepalive.md" .github/keepalive.md
           git add -- .github/keepalive.md
           git commit -q -m "keepalive: monthly touch"
-          git config --local http.https://github.com/.extraheader \
-            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          # The other job may have pushed first; take its commit before pushing.
-          git pull --rebase --quiet origin main
-          if git push --quiet origin HEAD:main 2> "$RUNNER_TEMP/keepalive-push.err"; then
-            echo "Keepalive pushed."
+          if git push --quiet origin HEAD:status 2> "$RUNNER_TEMP/keepalive-push.err"; then
+            echo "Keepalive pushed to the status branch."
           else
             cat "$RUNNER_TEMP/keepalive-push.err" >&2
-            # Main moved while this job ran. Re-sync with origin/main, keep this run's
-            # line, and try once more.
-            echo "Push rejected; re-syncing with origin/main and retrying once."
+            # The status branch moved while this job ran. Re-sync with it,
+            # keep this run's line, and try once more.
+            echo "Push rejected; re-syncing with origin/status and retrying once."
             cp .github/keepalive.md "$RUNNER_TEMP/keepalive.md"
-            git fetch --quiet origin main
-            git reset --hard --quiet origin/main
+            if git fetch --quiet --depth=1 origin status:refs/remotes/origin/status 2>/dev/null; then
+              git reset --hard --quiet origin/status
+            fi
             cp "$RUNNER_TEMP/keepalive.md" .github/keepalive.md
             git add -- .github/keepalive.md
             if git diff --cached --quiet; then
-              echo "The keepalive file on main is already current."
+              echo "The keepalive file on the status branch is already current."
             else
               git commit -q -m "keepalive: monthly touch"
-              if ! git push --quiet origin HEAD:main 2> "$RUNNER_TEMP/keepalive-push.err"; then
+              if git push --quiet origin HEAD:status 2> "$RUNNER_TEMP/keepalive-push.err"; then
+                echo "Keepalive pushed to the status branch on the second try."
+              else
                 cat "$RUNNER_TEMP/keepalive-push.err" >&2
                 if grep -qE "Protected branch update failed|required status checks are expected" "$RUNNER_TEMP/keepalive-push.err"; then
-                  # main has required status checks. A token push of a new
-                  # commit cannot satisfy them, so keep this run green and
-                  # report that the keepalive line stayed at the old commit.
-                  echo "::warning title=Keepalive not written::main is protected and requires status checks that this token push cannot satisfy. The keepalive line stays at the last committed copy."
+                  # The status branch is protected and requires status checks
+                  # that this token push cannot satisfy. Keep this run green
+                  # and report that the keepalive line stayed at the old commit.
+                  echo "::warning title=Keepalive not written::the status branch is protected and requires status checks that this token push cannot satisfy. The keepalive line stays at the last committed copy."
                 else
-                  echo "::error title=Keepalive not written::The keepalive line could not be pushed to main after one retry."
+                  echo "::error title=Keepalive not written::The keepalive line could not be pushed to the status branch after one retry."
                   git config --local --unset http.https://github.com/.extraheader
                   exit 1
                 fi
-              else
-                echo "Keepalive pushed on the second try."
               fi
             fi
           fi

@@ -167,3 +167,14 @@ Required env: `VALIDATORS` (comma-separated, ascending), `THRESHOLD`, `ADMIN_MUL
 - [Arbitrum finality](https://docs.arbitrum.io/how-arbitrum-works/deep-dives/finality) and
   [finality and chain reorganizations](https://docs.arbitrum.io/how-arbitrum-works/reference/finality-and-reorgs)
 - [Foundry](https://getfoundry.sh/) · [Slither detector documentation](https://github.com/crytic/slither/wiki/Detector-Documentation)
+
+## Status snapshots
+
+`main` is protected. The self-check workflow writes its status snapshots to the
+unprotected `status` branch, never to `main`:
+
+- [status/health.json](https://raw.githubusercontent.com/KingVacua/vacua-bridge/status/status/health.json)
+- [status/heal.json](https://raw.githubusercontent.com/KingVacua/vacua-bridge/status/status/heal.json)
+
+See also [status/README.md](status/README.md).
+
