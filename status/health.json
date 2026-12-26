@@ -1,29 +1,45 @@
 {
   "schema_version": 1,
   "repo": "KingVacua/vacua-bridge",
-  "changed_at": "2026-12-26T08:09:51Z",
-  "maintenance": true,
+  "changed_at": "2026-12-26T13:29:00Z",
+  "maintenance": false,
   "window_local": "02:00-03:00",
   "window_tz": "America/Chicago",
   "window_utc": "08:00-09:00 UTC",
   "repos": [
     {
       "repo": "KingVacua/vacua-bridge",
-      "checked_at": "2026-12-26T08:09:51Z",
-      "window_local": "02:00-03:00",
-      "window_tz": "America/Chicago",
-      "window_utc": "08:00-09:00 UTC",
-      "maintenance": true,
-      "newest": null,
-      "late": [],
+      "newest": {
+        "workflow": "self-check",
+        "sha": "8741209",
+        "conclusion": "in_progress",
+        "started_at": "2026-12-26T13:28:44Z"
+      },
+      "late": [
+        {
+          "workflow": "heal missed schedules",
+          "file": "heal-schedules.yml",
+          "last": "2026-12-26T08:09:10Z",
+          "reason": "quiet for 319 minutes"
+        }
+      ],
       "failed": [],
       "healed": [],
       "skipped": [
         {
           "workflow": "-",
-          "reason": "maintenance window: status only"
+          "reason": "skipped a run with an unreadable workflow path"
+        },
+        {
+          "workflow": "-",
+          "reason": "skipped a run with an unreadable workflow path"
         }
-      ]
+      ],
+      "checked_at": "2026-12-26T13:29:00Z",
+      "window_local": "02:00-03:00",
+      "window_tz": "America/Chicago",
+      "window_utc": "08:00-09:00 UTC",
+      "maintenance": false
     }
   ]
 }
