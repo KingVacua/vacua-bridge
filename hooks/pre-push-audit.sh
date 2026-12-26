@@ -582,6 +582,12 @@ check_tests() {
     return 0
   fi
 
+  if [ "$label" = "pytest" ] && [ "$STEP_STATUS" -eq 5 ]; then
+    record SKIP "tests" "skipped — pytest found no tests"
+    warn "no Python tests were found (pytest exit 5) — tests gate skipped"
+    return 0
+  fi
+
   if step_ok; then
     record PASS "tests" "$label passed"
   elif step_error_only; then
