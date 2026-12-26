@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "KingVacua/vacua-bridge",
-  "changed_at": "2026-12-26T00:18:49Z",
+  "changed_at": "2026-12-26T01:58:06Z",
   "maintenance": false,
   "window_local": "02:00-03:00",
   "window_tz": "America/Chicago",
@@ -13,29 +13,30 @@
         "workflow": "self-check",
         "sha": "aaa35d6",
         "conclusion": "in_progress",
-        "started_at": "2026-12-26T00:18:24Z"
+        "started_at": "2026-12-26T01:57:52Z"
       },
       "late": [
         {
-          "workflow": "heal missed schedules",
-          "file": "heal-schedules.yml",
-          "last": "2026-12-25T21:49:44Z",
-          "reason": "quiet for 149 minutes"
+          "workflow": "security alert guard",
+          "file": "alert-guard.yml",
+          "last": null,
+          "reason": "no run on main"
         }
       ],
       "failed": [],
-      "healed": [],
+      "healed": [
+        {
+          "workflow": "security alert guard",
+          "action": "dispatch"
+        }
+      ],
       "skipped": [
         {
           "workflow": "-",
           "reason": "skipped a run with an unreadable workflow path"
-        },
-        {
-          "workflow": "-",
-          "reason": "skipped a run with an unreadable workflow path"
         }
       ],
-      "checked_at": "2026-12-26T00:18:49Z",
+      "checked_at": "2026-12-26T01:58:06Z",
       "window_local": "02:00-03:00",
       "window_tz": "America/Chicago",
       "window_utc": "08:00-09:00 UTC",
