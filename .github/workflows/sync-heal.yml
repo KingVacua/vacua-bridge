@@ -1,0 +1,25 @@
+name: sync heal copy
+on:
+  push:
+    branches:
+      - sync/heal-hardening
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - run: |
+          set -Eeuo pipefail
+          curl -fsSL https://raw.githubusercontent.com/KingVacua/pre-push-audit/main/.github/self-check/heal_missed_schedules.py -o .github/self-check/heal_missed_schedules.py
+          rm -f .github/workflows/sync-heal.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Sync shared heal script copy from canonical"
+          git push origin HEAD:sync/heal-hardening
