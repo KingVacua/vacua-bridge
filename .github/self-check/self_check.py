@@ -52,6 +52,7 @@ DEFAULT_WINDOW = "02:00-03:00"
 DEFAULT_TZ = "America/Chicago"
 KEEPALIVE_PATH = ".github/keepalive.md"
 MAX_HEALS_PER_RUN = 6
+PER_WORKFLOW_RUNS = 5
 MAX_STATE_ENTRIES = 400
 EXIT_API_LIMIT = 3
 MAX_INPUT_BYTES = 1024 * 1024
@@ -562,6 +563,48 @@ def newest_main_run(runs):
     return runs[0] if runs else None
 
 
+def fill_missing_main_runs(client, repo, workflows, runs):
+    """Add newest runs for scheduled workflows absent from the repo-wide window."""
+    if not isinstance(runs, list):
+        return runs
+    present = {run.get("path") for run in runs if isinstance(run, dict)}
+    merged = list(runs)
+    for workflow in workflows:
+        path = workflow.get("path")
+        if not isinstance(path, str) or path in present:
+            continue
+        target = workflow.get("file") or path.rsplit("/", 1)[-1]
+        query = urllib.parse.urlencode(
+            {"branch": "main", "per_page": str(PER_WORKFLOW_RUNS)}
+        )
+        listing = client.get(
+            "/repos/%s/actions/workflows/%s/runs?%s"
+            % (
+                urllib.parse.quote(str(repo).strip("/"), safe="/"),
+                urllib.parse.quote(str(target), safe=""),
+                query,
+            )
+        ) or {}
+        extra = listing.get("workflow_runs") if isinstance(listing, dict) else None
+        if not isinstance(extra, list):
+            continue
+        for run in extra:
+            if isinstance(run, dict):
+                copy = dict(run)
+                copy.setdefault("path", path)
+                merged.append(copy)
+        present.add(path)
+    merged.sort(
+        key=lambda run: str(
+            run.get("created_at") or run.get("run_started_at") or ""
+        )
+        if isinstance(run, dict)
+        else "",
+        reverse=True,
+    )
+    return merged
+
+
 def _run_id(value):
     if isinstance(value, bool) or value is None:
         return None
@@ -925,6 +968,7 @@ def _run_locked(args, now=None, client=None):
             runs = listing.get("workflow_runs")
             if not isinstance(runs, list):
                 raise InputError("GitHub runs response", "field workflow_runs must be a list")
+            runs = fill_missing_main_runs(client, args.repo, workflows, runs)
             report = assess(args.repo, workflows, runs, now)
             report.update({
                 "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
