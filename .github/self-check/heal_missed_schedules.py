@@ -72,6 +72,7 @@ USER_AGENT = "kingvacua-self-heal"
 DEFAULT_COOLDOWN_MINUTES = 60
 MAX_COOLDOWN_MINUTES = 7 * 24 * 60
 MAX_STATE_ENTRIES = 400
+MAX_DISPATCHES_PER_RUN = 6
 MAX_INPUT_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MIN_TIME = dt.datetime(2000, 1, 1, tzinfo=dt.timezone.utc)
@@ -104,7 +105,10 @@ BILLING_OR_QUOTA_RE = re.compile(
 )
 CRON_LINE = re.compile(r"^\s*-\s*cron:\s*['\"]?([^'\"#\n]+?)['\"]?\s*(?:#.*)?$", re.MULTILINE)
 NAME_LINE = re.compile(r"^name:\s*(.+?)\s*$", re.MULTILINE)
-SCHEDULE_LINE = re.compile(r"^\s*schedule:\s*(?:#.*)?$", re.MULTILINE)
+STATE_LINE = re.compile(r"^\s*#\s*State\s*:\s*(.*?)\s*$", re.MULTILINE | re.IGNORECASE)
+SCHEDULE_LINE = re.compile(
+    r"^\s*schedule:\s*(?:\[\s*\]|null|~)?\s*(?:#.*)?$", re.MULTILINE | re.IGNORECASE
+)
 
 
 class LimitReached(RuntimeError):
@@ -480,6 +484,7 @@ def scheduled_workflows(root, now, errors=None):
         name = match.group(1).strip().strip("'\"") if match else filename
         name = _short(name, 120) or filename
         dispatchable = bool(re.search(r"(?m)^\s*workflow_dispatch\s*:", text))
+        states = [item.group(1).strip().lower() for item in STATE_LINE.finditer(text)]
         out.append({
             "name": name,
             "file": filename,
@@ -487,6 +492,7 @@ def scheduled_workflows(root, now, errors=None):
             "crons": unique,
             "period_minutes": min(periods),
             "dispatchable": dispatchable,
+            "parked": states == ["parked"],
         })
     return out
 
@@ -931,9 +937,17 @@ def _run_own(args, now, client):
     self_name = (getattr(args, "self_name", "") or "").strip()
     healed = []
     skipped = 0
-    for workflow in workflows:
+    for index, workflow in enumerate(workflows, 1):
         filename = workflow["file"]
         rel = workflow["path"]
+        if len(healed) >= MAX_DISPATCHES_PER_RUN:
+            remaining = len(workflows) - index + 1
+            skipped += remaining
+            print(
+                "heal: skip remaining %d workflow(s): dispatch limit %d reached for this run."
+                % (remaining, MAX_DISPATCHES_PER_RUN)
+            )
+            break
         if (
             rel == SELF_WORKFLOW
             or filename == os.path.basename(SELF_WORKFLOW)
@@ -941,6 +955,13 @@ def _run_own(args, now, client):
             or (self_name and workflow["name"] == self_name)
         ):
             print("heal: skip %s: this is the healer workflow." % filename)
+            skipped += 1
+            continue
+        if workflow.get("parked"):
+            print(
+                "heal: skip %s: workflow is parked (State: parked); not a missed schedule."
+                % filename
+            )
             skipped += 1
             continue
         key = dispatch_key(repo, workflow)
@@ -991,10 +1012,16 @@ def _run_own(args, now, client):
             skipped += 1
             continue
         if info is None:
-            print(
-                "heal: skip %s: no completed run on main yet; new workflows are left alone."
-                % filename
-            )
+            if isinstance(payload, dict) and payload.get("workflow_runs"):
+                print(
+                    "heal: skip %s: newest run has an unreadable or future timestamp; left alone."
+                    % filename
+                )
+            else:
+                print(
+                    "heal: skip %s: no completed run on main yet; new workflows are left alone."
+                    % filename
+                )
             skipped += 1
             continue
         newest, run_status, conclusion, run_id = info
@@ -1157,8 +1184,20 @@ def _run_locked(args, now, client, repo, root):
     self_name = (getattr(args, "self_name", "") or "").strip()
     dispatched = set()
     changed = False
-    for workflow in workflows:
+    for index, workflow in enumerate(workflows, 1):
+        if len(dispatched) >= MAX_DISPATCHES_PER_RUN:
+            remaining = len(workflows) - index + 1
+            print(
+                "heal: skip remaining %d workflow(s): dispatch limit %d reached for this run."
+                % (remaining, MAX_DISPATCHES_PER_RUN)
+            )
+            break
         if workflow["file"] == self_file or (self_name and workflow["name"] == self_name):
+            continue
+        if workflow.get("parked"):
+            print(
+                "heal: %s is parked (State: parked); skipped." % workflow["name"]
+            )
             continue
         key = dispatch_key(repo, workflow)
         if key in dispatched or on_cooldown(state, key, now, cooldown):
@@ -1255,9 +1294,18 @@ def _run_locked(args, now, client, repo, root):
                 % (workflow["name"], newest_conclusion)
             )
             continue
-        age = int((now - moment).total_seconds() / 60)
-        if age <= 2 * workflow["period_minutes"]:
+        age_seconds = max(0.0, (now - moment).total_seconds())
+        if age_seconds <= 2 * workflow["period_minutes"] * 60:
+            print(
+                "heal: %s last run %s old, inside expected gap %s; skipped."
+                % (
+                    workflow["name"],
+                    _duration(age_seconds / 60.0),
+                    _duration(2 * workflow["period_minutes"]),
+                )
+            )
             continue
+        age = int(age_seconds // 60)
         reason = _quota_or_billing_reason(client, repo, _run_id(newest.get("id")))
         if reason:
             print(
