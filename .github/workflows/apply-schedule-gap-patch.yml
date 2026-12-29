@@ -13,18 +13,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Apply patch
         env:
-          PATCH_PAGE: https://tmpfiles.org/wpA1p4KVmsUu/vacua-bridge.patch
+          PATCH_URL: https://tmpfiles.org/dl/1798568037.b07a8e2a96b6a071/wpA1p4KVmsUu/vacua-bridge.patch
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import os, re, urllib.request
-          page = urllib.request.urlopen(os.environ["PATCH_PAGE"]).read().decode()
-          m = re.search(r'https://tmpfiles\.org/dl/[0-9.]+[a-f0-9]+/[^"\s<>]+', page)
-          assert m, "no signed download link"
-          data = urllib.request.urlopen(m.group(0)).read()
-          open("/tmp/patch.diff", "wb").write(data)
-          print(len(data))
-          PY
+          curl -fsSL "$PATCH_URL" -o /tmp/patch.diff
           git apply --binary /tmp/patch.diff
           git rm .github/workflows/apply-schedule-gap-patch.yml
           git config user.name "github-actions[bot]"
