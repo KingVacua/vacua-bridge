@@ -1,0 +1,31 @@
+name: apply-backstop-tmp
+on:
+  push:
+    branches:
+      - backstop/heal-schedule
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Add the low-frequency heal backstop
+        env:
+          CRON_MINUTE: '34'
+        run: |
+          set -Eeuo pipefail
+          mkdir -p scripts
+          base="https://raw.githubusercontent.com/KingVacua/pre-push-audit/backstop/ext-healer-backstops"
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 "$base/scripts/dispatch_heal_schedule.py" -o scripts/dispatch_heal_schedule.py
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 "$base/scripts/github_request.py" -o scripts/github_request.py
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 30 "$base/templates/heal-backstop.yml" -o .github/workflows/heal-backstop.yml
+          sed -i "s/- cron: '5 4,16 \* \* \*'/- cron: '${CRON_MINUTE} 4,16 * * *'/" .github/workflows/heal-backstop.yml
+          chmod 755 scripts/dispatch_heal_schedule.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm .github/workflows/apply-backstop-tmp.yml
+          git add scripts/dispatch_heal_schedule.py scripts/github_request.py .github/workflows/heal-backstop.yml
+          git commit -m "Add low-frequency heal schedule backstop (K-168)"
+          git push
