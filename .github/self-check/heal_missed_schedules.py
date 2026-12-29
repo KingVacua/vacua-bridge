@@ -71,6 +71,7 @@ TOKEN_ENV_NAMES = ("GH_TOKEN", "GITHUB_TOKEN")
 USER_AGENT = "kingvacua-self-heal"
 DEFAULT_COOLDOWN_MINUTES = 60
 MAX_COOLDOWN_MINUTES = 7 * 24 * 60
+GAP_TOLERANCE_MINUTES = 1
 MAX_STATE_ENTRIES = 400
 MAX_DISPATCHES_PER_RUN = 6
 MAX_INPUT_BYTES = 1024 * 1024
@@ -340,6 +341,69 @@ def period_minutes(cron, now):
         return 0
     gaps = sorted((later - earlier).total_seconds() / 60 for earlier, later in zip(times, times[1:]))
     return int(gaps[len(gaps) // 2])
+
+
+def parse_listed_gap_minutes(value):
+    """Read one hand-listed expected gap as a positive number of minutes."""
+    if value is None or value == "":
+        return 0, "hand-listed expected gap is missing"
+    if isinstance(value, bool):
+        return 0, "hand-listed expected gap %r cannot be parsed" % (value,)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        match = re.fullmatch(r"([0-9]+)\s*([mhd]?)", text)
+        if not match:
+            return 0, "hand-listed expected gap %r cannot be parsed" % (value,)
+        amount = int(match.group(1))
+        unit = match.group(2)
+        if unit == "d":
+            amount *= 24 * 60
+        elif unit == "h":
+            amount *= 60
+    else:
+        try:
+            if isinstance(value, float) and not value.is_integer():
+                raise ValueError
+            amount = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0, "hand-listed expected gap %r cannot be parsed" % (value,)
+    if amount <= 0:
+        return 0, "hand-listed expected gap %r cannot be parsed" % (value,)
+    return amount, ""
+
+
+def workflow_gap_minutes(workflow, now):
+    """Return the expected gap from the workflow cron and check the listed gap.
+
+    The cron is the source of truth. The hand-listed period_minutes value must
+    be present, parse as a positive number of minutes (a number, or a short
+    15m, 6h or 1d duration), and be within one minute of the cron gap.
+    """
+    if not isinstance(workflow, dict):
+        raise ValueError("workflow entry is not readable")
+    crons = workflow.get("crons")
+    if not isinstance(crons, (list, tuple)) or not crons:
+        raise ValueError("has no cron expression to work out the expected gap")
+    periods = []
+    for cron in crons:
+        if not isinstance(cron, str) or not cron.strip():
+            raise ValueError("has a cron expression that cannot be read")
+        period = period_minutes(cron.strip(), now)
+        if period <= 0:
+            raise ValueError(
+                "has a cron expression that cannot be read: %s" % _short(cron, 80)
+            )
+        periods.append(period)
+    cron_gap = min(periods)
+    listed, error = parse_listed_gap_minutes(workflow.get("period_minutes"))
+    if error:
+        raise ValueError(error)
+    if abs(listed - cron_gap) > GAP_TOLERANCE_MINUTES:
+        raise ValueError(
+            "hand-listed expected gap %s differs from the cron gap %s by more than one minute"
+            % (_duration(listed), _duration(cron_gap))
+        )
+    return cron_gap
 
 
 def schedule_problem(text):
@@ -937,6 +1001,7 @@ def _run_own(args, now, client):
     self_name = (getattr(args, "self_name", "") or "").strip()
     healed = []
     skipped = 0
+    gap_errors = 0
     for index, workflow in enumerate(workflows, 1):
         filename = workflow["file"]
         rel = workflow["path"]
@@ -974,6 +1039,13 @@ def _run_own(args, now, client):
             continue
         if not workflow.get("dispatchable"):
             print("heal: skip %s: workflow has no workflow_dispatch trigger." % filename)
+            skipped += 1
+            continue
+        try:
+            gap = workflow_gap_minutes(workflow, now)
+        except ValueError as error:
+            print("Error: %s: %s" % (rel, error), file=sys.stderr)
+            gap_errors += 1
             skipped += 1
             continue
         encoded = urllib.parse.quote(filename, safe="")
@@ -1041,8 +1113,7 @@ def _run_own(args, now, client):
             skipped += 1
             continue
         age = max(0.0, (now - newest).total_seconds() / 60.0)
-        gap = workflow["period_minutes"]
-        if age <= gap:
+        if age <= gap + GAP_TOLERANCE_MINUTES:
             print(
                 "heal: skip %s: last run %s old, inside expected gap %s."
                 % (filename, _duration(age), _duration(gap))
@@ -1114,7 +1185,7 @@ def _run_own(args, now, client):
         "heal: checked %d workflow(s); dispatched %d; skipped %d; dry_run=%s."
         % (len(workflows), len(healed), skipped, "true" if dry_run else "false")
     )
-    return 0
+    return 1 if gap_errors else 0
 
 
 # --- one heal run ----------------------------------------------------------
@@ -1184,6 +1255,7 @@ def _run_locked(args, now, client, repo, root):
     self_name = (getattr(args, "self_name", "") or "").strip()
     dispatched = set()
     changed = False
+    gap_errors = 0
     for index, workflow in enumerate(workflows, 1):
         if len(dispatched) >= MAX_DISPATCHES_PER_RUN:
             remaining = len(workflows) - index + 1
@@ -1198,6 +1270,12 @@ def _run_locked(args, now, client, repo, root):
             print(
                 "heal: %s is parked (State: parked); skipped." % workflow["name"]
             )
+            continue
+        try:
+            gap = workflow_gap_minutes(workflow, now)
+        except ValueError as error:
+            print("Error: %s: %s" % (workflow["path"], error), file=sys.stderr)
+            gap_errors += 1
             continue
         key = dispatch_key(repo, workflow)
         if key in dispatched or on_cooldown(state, key, now, cooldown):
@@ -1295,13 +1373,13 @@ def _run_locked(args, now, client, repo, root):
             )
             continue
         age_seconds = max(0.0, (now - moment).total_seconds())
-        if age_seconds <= 2 * workflow["period_minutes"] * 60:
+        if age_seconds <= (2 * gap + GAP_TOLERANCE_MINUTES) * 60:
             print(
                 "heal: %s last run %s old, inside expected gap %s; skipped."
                 % (
                     workflow["name"],
                     _duration(age_seconds / 60.0),
-                    _duration(2 * workflow["period_minutes"]),
+                    _duration(2 * gap),
                 )
             )
             continue
@@ -1340,7 +1418,7 @@ def _run_locked(args, now, client, repo, root):
             print("Error: %s: cannot save state (%s)" % (args.state, _short(error, 300)), file=sys.stderr)
             return 1
         print("heal: %s is %d minutes old; dispatched." % (workflow["name"], age))
-    return 0
+    return 1 if gap_errors else 0
 
 
 def main(argv=None):
