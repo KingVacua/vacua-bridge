@@ -1,21 +1,24 @@
-# Purpose: Dispatch this repository's 30-minute schedule healer twice a day on an independent trigger path.
+# Purpose: Dispatch this repository's stale scheduled workflows on an independent short schedule.
 # State: live
 # The 30-minute heal-schedules workflow can lose its schedule when GitHub drops
-# high-frequency schedules (K-166). This low-frequency workflow runs twice
-# a day on hours 4 and 16 UTC, on pushes to main and by hand, and dispatches
-# heal-schedules.yml on an independent path. The healer decides which workflows
-# are truly missing and never dispatches a fresh one (K-166, K-168). The
-# canonical copy of this template lives in KingVacua/pre-push-audit and each
-# repository changes only the cron minute so the carriers do not fire together.
+# high-frequency schedules (K-166). This backstop runs at a short cadence on an
+# independent path, on pushes to main and by hand, and dispatches every
+# scheduled workflow that is older than twice its expected cron gap (K-166,
+# K-168, K-169). It skips fresh workflows, active runs and workflows with no
+# run history. The canonical copy of this template lives in
+# KingVacua/pre-push-audit and each repository changes only the cron phase so
+# the carriers do not fire together.
 name: heal schedule backstop
 
 on:
   push:
     branches: [main]
   schedule:
-    # Twice a day on hours 4 and 16 UTC, on a minute no other scheduled
-    # workflow in this repository uses. Each repository uses its own minute.
-    - cron: '34 4,16 * * *'
+    # Short cadence on a phase that does not clash with another scheduled
+    # workflow in this repository. The canonical reference uses minute phase
+    # 1-59/10; each repository changes only the minute field to its own phase
+    # with a period at most half its shortest watched gap (K-169).
+    - cron: '3-58/5 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -27,18 +30,19 @@ concurrency:
 
 jobs:
   backstop:
-    name: Dispatch the schedule healer
+    name: Dispatch stale scheduled workflows
     permissions:
       contents: read   # checkout this repository's backstop script
-      actions: write  # dispatch this repository's own heal-schedules workflow
+      actions: write  # dispatch this repository's own scheduled workflows
+      issues: write   # open or update the one schedule drift dispatch issue
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Dispatch the schedule healer backstop
+      - name: Dispatch stale scheduled workflows
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
