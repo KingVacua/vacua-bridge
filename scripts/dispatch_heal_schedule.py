@@ -251,12 +251,13 @@ def load_healer(root):
     raise RuntimeError("shared healer script is missing")
 
 
-def load_workflows(root, now):
+def load_workflows(root, now, healer=None):
     """Return (workflows, errors) from the local checkout."""
-    try:
-        healer = load_healer(root)
-    except Exception as error:  # noqa: BLE001 - an unreadable repo is reported
-        return None, ["cannot read repository workflows: %s" % _short(error)]
+    if healer is None:
+        try:
+            healer = load_healer(root)
+        except Exception as error:  # noqa: BLE001 - an unreadable repo is reported
+            return None, ["cannot read repository workflows: %s" % _short(error)]
     errors = []
     try:
         workflows = healer.scheduled_workflows(os.path.abspath(root), now, errors)
@@ -382,6 +383,7 @@ def run_backstop(
     ref=DEFAULT_REF,
     self_file="",
     unreadable_reason="",
+    healer=None,
 ):
     """Check every scheduled workflow once and dispatch only the stale ones."""
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -391,7 +393,14 @@ def run_backstop(
     if summary_path is None:
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
 
-    result = {"dispatched": [], "checked": 0, "skipped": 0, "issue": "none", "code": 0}
+    result = {
+        "dispatched": [],
+        "checked": 0,
+        "skipped": 0,
+        "gap_errors": 0,
+        "issue": "none",
+        "code": 0,
+    }
     if not isinstance(repo, str) or not REPO_RE.fullmatch(repo.strip()):
         print("backstop: cannot read repository %s: repo must look like owner/name" % _short(repo))
         return result
@@ -402,6 +411,17 @@ def run_backstop(
             % (repo, _short(unreadable_reason or "workflow list is missing"))
         )
         return result
+    if healer is None:
+        try:
+            healer = load_healer(".")
+        except Exception as error:  # noqa: BLE001 - an unreadable repo is reported
+            print(
+                "backstop: cannot read repository %s: %s"
+                % (repo, _short(error))
+            )
+            result["skipped"] += 1
+            result["code"] = 1
+            return result
 
     for workflow in workflows:
         if not isinstance(workflow, dict):
@@ -432,15 +452,14 @@ def run_backstop(
             result["skipped"] += 1
             continue
         try:
-            gap = int(workflow.get("period_minutes") or 0)
-        except (TypeError, ValueError):
-            gap = 0
-        if gap <= 0:
+            gap = healer.workflow_gap_minutes(workflow, now)
+        except Exception as error:  # noqa: BLE001 - a bad hand-listed gap is a plain error
             print(
-                "backstop: cannot read repository %s: %s has no readable expected gap; skipped."
-                % (repo, filename)
+                "backstop: cannot read repository %s: %s: %s; skipped."
+                % (repo, filename, _short(error))
             )
             result["skipped"] += 1
+            result["gap_errors"] += 1
             continue
         encoded = urllib.parse.quote(filename, safe="")
         runs_path = (
@@ -547,6 +566,8 @@ def run_backstop(
         "backstop: checked %d workflow(s); dispatched %d; skipped %d."
         % (result["checked"], len(result["dispatched"]), result["skipped"])
     )
+    if result["gap_errors"]:
+        result["code"] = 1
     return result
 
 
@@ -570,7 +591,13 @@ def main(argv=None, opener=None, now=None, client=None):
         )
         return 0
     now = now or dt.datetime.now(dt.timezone.utc)
-    workflows, errors = load_workflows(args.root, now)
+    try:
+        healer = load_healer(args.root)
+    except Exception as error:  # noqa: BLE001 - an unreadable repo is reported
+        healer = None
+        workflows, errors = None, ["cannot read repository workflows: %s" % _short(error)]
+    else:
+        workflows, errors = load_workflows(args.root, now, healer=healer)
     for error in errors:
         print("backstop: %s: %s" % (repo, _short(error)))
     if workflows is None or (not workflows and errors):
@@ -599,6 +626,7 @@ def main(argv=None, opener=None, now=None, client=None):
         now=now,
         ref=args.ref,
         self_file=os.path.basename(SELF_WORKFLOW),
+        healer=healer,
     )
     return result["code"]
 
