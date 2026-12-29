@@ -1,8 +1,8 @@
 # Purpose: Dispatch this repository's 30-minute schedule healer twice a day on an independent trigger path.
 # State: live
 # The 30-minute heal-schedules workflow can lose its schedule when GitHub drops
-# high-frequency schedules (K-166). This low-frequency workflow runs at :34 UTC
-# on hours 4 and 16, on pushes to main and by hand, and dispatches
+# high-frequency schedules (K-166). This low-frequency workflow runs twice
+# a day on hours 4 and 16 UTC, on pushes to main and by hand, and dispatches
 # heal-schedules.yml on an independent path. The healer decides which workflows
 # are truly missing and never dispatches a fresh one (K-166, K-168). The
 # canonical copy of this template lives in KingVacua/pre-push-audit and each
