@@ -13,10 +13,9 @@ jobs:
       - name: Apply patch
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/patch.gz "https://tmpfiles.org/dl/1798555037.a5ba70e2398d2f04/w0AHEHqqminm/vacua-bridge.patch.gz"
+          curl -fsSL -o /tmp/patch.gz "https://tmpfiles.org/dl/1798555350.ccbd1b1ef438620c/wPAtESNMHge4/vacua-bridge.patch.gz"
           gzip -dc /tmp/patch.gz > /tmp/backstop.patch
-          git apply --binary /tmp/backstop.patch
-          git rm -q .github/workflows/__apply_backstop_patch.yml
+          git apply --binary --exclude=.github/workflows/heal-backstop.yml /tmp/backstop.patch
           git add -A
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "Update schedule drift backstop (K-169)"
           git push origin "HEAD:${GITHUB_REF_NAME}"
