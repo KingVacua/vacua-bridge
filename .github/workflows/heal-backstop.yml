@@ -16,9 +16,10 @@ on:
   schedule:
     # Short cadence on a phase that does not clash with another scheduled
     # workflow in this repository. The canonical reference uses minute phase
-    # 1-59/10; each repository changes only the minute field to its own phase
-    # with a period at most half its shortest watched gap (K-169).
-    - cron: '3-58/5 * * * *'
+    # 1,11,21,31,41,51; each repository changes only the minute field to its own
+    # phase with a period at most half its shortest watched gap (K-169). The
+    # minutes are listed as values because a range with a step is banned (P34).
+    - cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'
   workflow_dispatch:
 
 permissions:
