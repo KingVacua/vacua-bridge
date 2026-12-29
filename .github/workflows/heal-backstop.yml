@@ -1,0 +1,45 @@
+# Purpose: Dispatch this repository's 30-minute schedule healer twice a day on an independent trigger path.
+# State: live
+# The 30-minute heal-schedules workflow can lose its schedule when GitHub drops
+# high-frequency schedules (K-166). This low-frequency workflow runs at :34 UTC
+# on hours 4 and 16, on pushes to main and by hand, and dispatches
+# heal-schedules.yml on an independent path. The healer decides which workflows
+# are truly missing and never dispatches a fresh one (K-166, K-168). The
+# canonical copy of this template lives in KingVacua/pre-push-audit and each
+# repository changes only the cron minute so the carriers do not fire together.
+name: heal schedule backstop
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Twice a day on hours 4 and 16 UTC, on a minute no other scheduled
+    # workflow in this repository uses. Each repository uses its own minute.
+    - cron: '34 4,16 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heal-backstop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  backstop:
+    name: Dispatch the schedule healer
+    permissions:
+      contents: read   # checkout this repository's backstop script
+      actions: write  # dispatch this repository's own heal-schedules workflow
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dispatch the schedule healer backstop
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/dispatch_heal_schedule.py --repo "$GITHUB_REPOSITORY"
