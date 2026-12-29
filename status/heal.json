@@ -9,7 +9,7 @@
     "KingVacua/vacua-bridge|heal missed schedules|2026-12-26": "2026-12-26T22:10:31Z",
     "KingVacua/vacua-bridge|heal missed schedules|2026-12-27": "2026-12-27T23:20:24Z",
     "KingVacua/vacua-bridge|heal missed schedules|2026-12-28": "2026-12-28T21:36:26Z",
-    "KingVacua/vacua-bridge|heal missed schedules|2026-12-29": "2026-12-29T03:59:21Z",
+    "KingVacua/vacua-bridge|heal missed schedules|2026-12-29": "2026-12-29T12:21:40Z",
     "KingVacua/vacua-bridge|security alert guard|2026-12-26": "2026-12-26T01:58:06Z",
     "KingVacua/vacua-bridge|security alert guard|2026-12-27": "2026-12-27T16:45:48Z",
     "KingVacua/vacua-bridge|self-check|2026-12-20": "2026-12-20T23:00:20Z",
@@ -22,7 +22,7 @@
     "KingVacua/vacua-bridge|self-check|2026-12-27": "2026-12-27T21:13:21Z",
     "KingVacua/vacua-bridge|self-check|2026-12-28": "2026-12-28T19:40:01Z",
     "KingVacua/vacua-bridge|self-check|2026-12-29": "2026-12-29T10:56:42Z",
-    "heal|KingVacua/vacua-bridge|.github/workflows/heal-schedules.yml": "2026-12-29T03:59:21Z",
+    "heal|KingVacua/vacua-bridge|.github/workflows/heal-schedules.yml": "2026-12-29T12:21:40Z",
     "heal|KingVacua/vacua-bridge|.github/workflows/self-check.yml": "2026-12-29T10:56:42Z"
   },
   "reruns": {}
